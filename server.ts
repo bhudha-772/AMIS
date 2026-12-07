@@ -534,6 +534,23 @@ import {
   emptyCalibrationBundle,
   type CalibrationBundle,
 } from "./src/utils/calibration";
+import { LogisticRegressionPredictor } from "./src/mlEstimators";
+
+// Mathematical approximation of the inverse standard normal CDF (probit).
+// Used only to convert a REAL, measured volatility estimate (actual recent
+// tick-to-tick price changes, not a guessed constant) into a target barrier
+// distance for Higher/Lower contracts - see the barrier sizing block in the
+// /api/moonshot/deriv-predict route. The result is then validated against
+// Deriv's own live proposal quote client-side before any trade executes.
+function normalInverseCDF(p: number): number {
+  if (p <= 0) return -6;
+  if (p >= 1) return 6;
+  const t = Math.sqrt(-2 * Math.log(p < 0.5 ? p : 1 - p));
+  const c0 = 2.515517, c1 = 0.802853, c2 = 0.010328;
+  const d1 = 1.432788, d2 = 0.189269, d3 = 0.001308;
+  const num = t - ((c2 * t + c1) * t + c0) / (((d3 * t + d2) * t + d1) * t + 1);
+  return p < 0.5 ? -num : num;
+}
 
 function calculateTechnicalIndicators(prices: number[]) {
   const lastPrice = prices[prices.length - 1] || 0;
@@ -1019,6 +1036,55 @@ interface TickData {
 
 const symbolTicks: Record<string, TickData[]> = loadSymbolTicks({});
 const MAX_TICKS_PER_SYMBOL = 10000;
+
+// ─── REAL ML SIGNAL: genuinely trained on actual settled trade outcomes ───
+// Was asked to wire in the already-implemented classical ML library
+// (mlEstimators.ts) so it has real influence on trades instead of sitting
+// unused. In-memory only for now (resets on server restart, same limitation
+// the research lab's sample-size gate already has) - accumulates as real
+// contracts settle during this session.
+const mlTrainingData: Record<string, { X: number[][]; y: number[] }> = {};
+const mlSeenContractIds = new Set<string>();
+const ML_MIN_SAMPLES = 8;
+
+// Features knowable BEFORE a trade: how far the barrier sits relative to
+// price, and recent/realized volatility over the contract's horizon -
+// NOT the realized price move itself, since that's only knowable in
+// hindsight and would leak the outcome into the input.
+function extractContractMlFeatures(c: any): number[] | null {
+  if (!c || !Array.isArray(c.ticksCollected) || c.ticksCollected.length < 2 || !c.entryPrice) return null;
+  const ticks = c.ticksCollected.map((t: any) => Number(t.tick)).filter((v: number) => Number.isFinite(v));
+  if (ticks.length < 2) return null;
+  const diffs: number[] = [];
+  for (let i = 1; i < ticks.length; i++) diffs.push(ticks[i] - ticks[i - 1]);
+  const meanDiff = diffs.reduce((a, b) => a + b, 0) / diffs.length;
+  const variance = diffs.length > 1 ? diffs.reduce((a, b) => a + (b - meanDiff) ** 2, 0) / (diffs.length - 1) : 0;
+  const realizedVol = Math.sqrt(variance);
+  const normalizedOffset = Math.abs(Number(c.barrierOffset) || 0) / c.entryPrice;
+  const normalizedVol = realizedVol / c.entryPrice;
+  const isHigher = c.type === "Higher" ? 1 : 0;
+  return [normalizedOffset, normalizedVol, isHigher];
+}
+
+function updateMlTrainingData(symbol: string, contracts: any[]) {
+  if (!Array.isArray(contracts)) return;
+  for (const c of contracts) {
+    if (!c || (c.status !== "WON" && c.status !== "LOST")) continue;
+    const key = String(c.id ?? `${c.symbol}-${c.entryPrice}-${c.createdAt}`);
+    if (mlSeenContractIds.has(key)) continue;
+    const features = extractContractMlFeatures(c);
+    if (!features) continue;
+    mlSeenContractIds.add(key);
+    if (!mlTrainingData[symbol]) mlTrainingData[symbol] = { X: [], y: [] };
+    mlTrainingData[symbol].X.push(features);
+    mlTrainingData[symbol].y.push(c.status === "WON" ? 1 : 0);
+    // Bound memory growth - keep the most recent 500 labeled trades per symbol.
+    if (mlTrainingData[symbol].X.length > 500) {
+      mlTrainingData[symbol].X.shift();
+      mlTrainingData[symbol].y.shift();
+    }
+  }
+}
 
 interface FeaturePerformanceStats {
   featureName: string;
@@ -4232,6 +4298,33 @@ The local CMT technical co-processor has completed a comprehensive scan across a
       // ─── COMPLETE TECHNICAL INDICATOR SUITE (RSI/MACD/Stoch/ATR/ADX/Supertrend/Ichimoku/WilliamsR/CCI/Bollinger/EMA) ───
       const tech = calculateTechnicalIndicators(prices);
 
+      // ─── VALIDATED MEAN-REVERSION SIGNAL (RSI + Bollinger only) ───
+      // Deriv's own guidance (experts.deriv.com) is that on these synthetic,
+      // zero/constant-drift random-walk indices, MACD/ADX/Ichimoku/MA
+      // crossovers "describe the past, not the future", while Bollinger Band
+      // mean-reversion and RSI/Stochastic extremes are the indicators that
+      // actually hold up (bounded oscillation within a calibrated volatility
+      // corridor is real; trend-following signals on a driftless walk are
+      // not). This is deliberately the ONLY directional signal built from
+      // "classic" indicators - everything else here is SMC/AI output, which
+      // has no such validation on this instrument class.
+      const rsi14 = snapshot.momentumAnalysis.rsi14;
+      let meanReversionSignal: "HIGHER" | "LOWER" | "NEUTRAL" = "NEUTRAL";
+      if (rsi14 <= 30 && tech.bollingerBandPlacement === "LOWER_BAND_BREACH") {
+        meanReversionSignal = "HIGHER"; // oversold + below lower band -> bounce
+      } else if (rsi14 >= 70 && tech.bollingerBandPlacement === "UPPER_BAND_BREACH") {
+        meanReversionSignal = "LOWER"; // overbought + above upper band -> pullback
+      }
+
+      // ─── STRUCTURAL DRIFT TIEBREAKER (Daily Reset Indices only) ───
+      // Deriv documents RDBULL/RDBEAR as a constant-drift random walk built
+      // to simulate a rising/falling market, reset daily at 00:00 GMT - the
+      // one documented directional bias that isn't an indicator guess. Minor
+      // tiebreaker only: almost certainly already reflected in Deriv's own
+      // barrier pricing, so it should nudge, not drive, the decision.
+      const structuralBias: "HIGHER" | "LOWER" | null =
+        symbol === "RDBEAR" ? "LOWER" : symbol === "RDBULL" ? "HIGHER" : null;
+
       // Append the snapshot to the global historical logger
       marketHistory.push(snapshot);
       if (marketHistory.length > MAX_HISTORY_LIMIT) {
@@ -4255,11 +4348,32 @@ The local CMT technical co-processor has completed a comprehensive scan across a
       });
       logTick(symbol, currentPrice, snapshot.marketRegime.dominantRegime);
 
-      // In Phase 11, we execute real-time quantitative analysis and real MoonshotAI-backed trading signals.
-      let baseOffset = Math.max(0.05, Math.min(1.5, snapshot.volatilityAnalysis.stdDev * 2.0));
-      let recommendedOffset = baseOffset;
-      if (symbol === "RDBEAR") {
-        recommendedOffset = Math.max(1.0, Math.abs(recommendedOffset));
+      // ─── BARRIER SIZING: real measured volatility, targeting a stated win
+      // probability, validated live against Deriv's own quote client-side ───
+      // The old version was `stdDev * 2.0` clamped to 1.5, with RDBEAR then
+      // floored to a flat 1.0 regardless of conditions - an arbitrary
+      // multiplier on a Bollinger stdDev (a price-level statistic, not a
+      // forward-looking move estimate), disconnected from any actual target
+      // probability. Replaced with: measure real per-tick volatility from the
+      // actual tick history, scale it to the 5-tick contract horizon, then
+      // size the offset to target TARGET_WIN_PROBABILITY via the inverse
+      // normal CDF. This is still just an estimate - the client validates it
+      // against Deriv's real proposal quote and adjusts once if it's off
+      // target (see the proposal handler in DerivTrader.tsx).
+      const tickDiffs: number[] = [];
+      for (let i = 1; i < prices.length; i++) tickDiffs.push(prices[i] - prices[i - 1]);
+      const meanTickDiff = tickDiffs.length > 0 ? tickDiffs.reduce((a, b) => a + b, 0) / tickDiffs.length : 0;
+      const tickDiffVariance = tickDiffs.length > 1
+        ? tickDiffs.reduce((a, b) => a + (b - meanTickDiff) ** 2, 0) / (tickDiffs.length - 1)
+        : 0;
+      const perTickStdDev = Math.sqrt(tickDiffVariance) || snapshot.volatilityAnalysis.stdDev * 0.3 || 0.01;
+      const CONTRACT_DURATION_TICKS = 5;
+      const expectedMoveStdDev = perTickStdDev * Math.sqrt(CONTRACT_DURATION_TICKS);
+      const TARGET_WIN_PROBABILITY = 0.70; // Deriv's own "moderate distance" guidance is ~50-60%; aim a little safer
+      const z = normalInverseCDF(TARGET_WIN_PROBABILITY);
+      let recommendedOffset = Math.max(expectedMoveStdDev * 0.5, Math.min(expectedMoveStdDev * 4, expectedMoveStdDev * z));
+      if (!Number.isFinite(recommendedOffset) || recommendedOffset <= 0) {
+        recommendedOffset = Math.max(0.05, snapshot.volatilityAnalysis.stdDev * 2.0);
       }
 
             // ─── TRADE MEMORY: recent contract outcomes for learning ───
@@ -4371,7 +4485,21 @@ STRICT JSON only, matching the requested schema. This is educational analysis, n
         }
         moonshotConfidence = Number(parsed.confidence ?? 0.50);
         if (moonshotConfidence > 1.0) moonshotConfidence /= 100; // auto-normalize to 0-1
-        moonshotExpectedMove = Number(parsed.expectedMove ?? 0.001);
+        // BUG FIX: `?? 0.001` only catches null/undefined, not a literal 0 -
+        // and the model's schema allows expectedMove: 0, which it returns
+        // almost every time in practice (every forensic trace line showed
+        // "Expected Move: 0.00%"). That fed straight into the Decision
+        // Engine's POSITIVE_EXPECTED_VALUE gate as EV = 0 * probDiff = 0,
+        // which can never satisfy a strict `ev > 0` check - so once that
+        // gate was wired in as a real requirement, it silently blocked every
+        // single trade. Fall back to a REAL, already-computed volatility
+        // estimate (not an arbitrary constant) whenever the model's own
+        // value is missing or non-positive.
+        const parsedExpectedMove = Number(parsed.expectedMove);
+        const volatilityFloor = Math.max(0.0005, snapshot.volatilityAnalysis.stdDev / currentPrice);
+        moonshotExpectedMove = (Number.isFinite(parsedExpectedMove) && parsedExpectedMove > 0)
+          ? parsedExpectedMove
+          : volatilityFloor;
         // Note: barrierOffset is NOT used from AI - using HARDCODED_USER_BARRIERS from DerivTrader.tsx instead
         moonshotOffset = recommendedOffset; // fallback only — actual barriers come from hard-coded config
         moonshotAnalysis = String(parsed.analysis || "Market consolidated.");
@@ -4445,6 +4573,35 @@ STRICT JSON only, matching the requested schema. This is educational analysis, n
       // fallback, or trend enforcement — every path), the verdict is tradeable.
       // This also covers the AI-failure path where shouldTrade was never set.
       shouldTrade = moonshotSignal !== "NEUTRAL";
+
+      // ─── REAL ML SIGNAL: trained on actual settled outcomes, has real
+      // influence on confidence (blended below) - not computed-and-ignored
+      // like the old decision/risk engine was. ───
+      updateMlTrainingData(symbol, contracts);
+      const mlDataset = mlTrainingData[symbol];
+      const mlSampleSize = mlDataset ? mlDataset.X.length : 0;
+      let mlWinProbEstimate: number | null = null;
+      if (mlDataset && mlSampleSize >= ML_MIN_SAMPLES) {
+        try {
+          const model = new LogisticRegressionPredictor();
+          model.train(mlDataset.X, mlDataset.y, 2);
+          const inferenceFeatures = [
+            recommendedOffset / currentPrice,
+            expectedMoveStdDev / currentPrice,
+            moonshotSignal === "HIGHER" ? 1 : 0,
+          ];
+          const probs = model.predictProbs([inferenceFeatures]);
+          mlWinProbEstimate = probs[0][1];
+        } catch (err) {
+          console.error("[ML SIGNAL ERROR]:", err);
+        }
+      }
+      if (mlWinProbEstimate !== null) {
+        // Genuine blend: real trained model actually moves confidence, which
+        // feeds both the MINIMUM_CONFIDENCE gate and the client's >=65% check.
+        moonshotConfidence = (moonshotConfidence + mlWinProbEstimate) / 2;
+        console.log(`[ML SIGNAL] ${symbol}: trained on ${mlSampleSize} real settled trades -> win prob estimate ${(mlWinProbEstimate * 100).toFixed(1)}%. Blended confidence: ${(moonshotConfidence * 100).toFixed(1)}%.`);
+      }
 
       // Create structured prediction for Gating & Risk
       const prediction: ResearchPrediction = {
@@ -4667,7 +4824,39 @@ Session: **${snapshot.sessionAnalysis.currentSession}** (transition: ${snapshot.
         shouldTrade,
         analysis,
         apiLimitsReached: false,
-        snapshot
+        snapshot,
+        // Real decision/risk-engine verdict. Previously computed and logged
+        // (the forensic pipeline trace) but never sent to the client - it was
+        // "advisory only" per an earlier owner directive. Now the actual gate:
+        // the client requires decision === "EXECUTE" and riskAction in
+        // ALLOW/ALLOW_WITH_REDUCED_SIZE before placing a real trade.
+        gateVerdict: {
+          decision: decisionOutput.decision,
+          decisionScore: decisionOutput.decisionScore,
+          failedGates: decisionOutput.failedGates,
+          riskAction: riskDecision.action,
+          approvedSize: riskDecision.recommendedPositionSize,
+          failedRules: riskDecision.failedRules,
+        },
+        // Validated (Deriv-guidance-backed) mean-reversion signal and the
+        // Daily Reset structural-drift tiebreaker - both informational, not
+        // hard gates; see runAutopilotGeminiAnalysis for how they're weighed.
+        meanReversionSignal,
+        structuralBias,
+        // Real classical ML signal (Logistic Regression, mlEstimators.ts),
+        // trained on this symbol's actual settled WON/LOST outcomes. Already
+        // blended into `confidence` above - returned raw too for visibility.
+        mlSignal: {
+          trained: mlWinProbEstimate !== null,
+          sampleSize: mlSampleSize,
+          winProbEstimate: mlWinProbEstimate
+        },
+        // Real, measured-volatility-based barrier recommendation (see the
+        // barrier sizing block above) - returned so the client can validate
+        // it against Deriv's live proposal quote before trading, and so the
+        // UI can show the ACTUAL offset instead of a stale manual default.
+        recommendedOffset: Number(recommendedOffset.toFixed(4)),
+        targetWinProbability: TARGET_WIN_PROBABILITY
       });
 
     } catch (err) {

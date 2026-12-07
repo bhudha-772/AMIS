@@ -810,7 +810,23 @@ function generateTradeSetup(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// VOLUME PROFILE ENGINE — Fixed Range Volume Profile + Point of Control (POC)
+// VOLATILITY EQUILIBRIUM ENGINE — Fixed Range Price Profile + Point of Control (POC)
+//
+// Reconstructed from a true Volume Profile: Deriv's synthetic/derived indices
+// carry no real traded volume (confirmed on experts.deriv.com - "there is no
+// volume" on these instruments), so weighting bins by `candle.volume` was
+// always weighting by a constant (every candle fell back to 1). Real Volume
+// Profile also has no theoretical basis here anyway - there's no real order
+// flow or institutional footprint behind a cryptographically random walk.
+//
+// What's reconstructed: each candle's contribution to a bin is now weighted
+// by the INVERSE of its own price range (tight-range, "compressed" candles
+// count more; wide, fast-moving candles count less). The resulting POC marks
+// the price zone where the market has recently been most locally stable -
+// a legitimate "equilibrium"/consolidation concept on a fixed-volatility
+// random walk, in the same family as the Bollinger-Band mean-reversion logic
+// Deriv's own guidance DOES validate for these indices, rather than claiming
+// to detect real trading activity that doesn't exist on this instrument.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function calculateFixedRangeVolumeProfile(
@@ -836,14 +852,20 @@ export function calculateFixedRangeVolumeProfile(
   const bins = new Map<number, { volume: number; touches: number }>();
   for (const c of rangeCandles) {
     const typicalPrice = (c.high + c.low + c.close) / 3;
-    const volume = c.volume > 0 ? c.volume : 1;
+    // Volatility-equilibrium weight: inverse of this candle's own range, so
+    // tight/compressed candles (low local volatility - time genuinely spent
+    // consolidating) count for more than wide, fast-moving ones (just
+    // passing through). Floored at 10% of binSize so a near-zero-range
+    // candle can't produce a runaway weight.
+    const candleRange = Math.max(c.high - c.low, binSize * 0.1);
+    const weight = 1 / candleRange;
     const lowBin = Math.floor((c.low - rangeLow) / binSize);
     const highBin = Math.floor((c.high - rangeLow) / binSize);
     for (let b = lowBin; b <= highBin && b < binCount; b++) {
       const binKey = b;
       const binPrice = rangeLow + (binKey + 0.5) * binSize;
       const existing = bins.get(binKey) ?? { volume: 0, touches: 0 };
-      existing.volume += volume / (highBin - lowBin + 1);
+      existing.volume += weight / (highBin - lowBin + 1);
       existing.touches += 1;
       bins.set(binKey, existing);
     }

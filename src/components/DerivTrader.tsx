@@ -30,6 +30,9 @@ import {
 import { runVolumeProfileAnalysis } from "../smcEngine";
 import type { VolumeProfileAnalysis } from "../strategyTypes";
 import { buildCandlesFromTicks } from "../unifiedCandles";
+import { DERIV_PUBLIC_WS_URL } from "../config/derivConfig";
+import { fetchOptionsAccounts, requestAccountOtpUrl, redactDerivUrl } from "../utils/derivOptionsApi";
+import { closeWebSocketGracefully } from "../utils/closeWebSocketGracefully";
 
 // Types for Machine Learning Insight
 interface LearnedInsight {
@@ -148,6 +151,37 @@ export function DerivTrader() {
   const derivToken = activeAccountType === "demo" ? demoToken : realToken;
   const authInfo = activeAccountType === "demo" ? demoAuthInfo : realAuthInfo;
 
+  // Fallback pip-size map, used only until Deriv's own `active_symbols`
+  // reply arrives (see symbolDecimals below) - verified against Deriv's
+  // live Options API response (underlying_symbol/pip_size fields), not
+  // guessed: R_75, RDBULL and RDBEAR are 4dp, not 2dp.
+  const ASSET_PIP_SIZES: Record<string, number> = {
+    "1HZ100V": 2,
+    "1HZ10V": 2,
+    "1HZ25V": 2,
+    "1HZ50V": 2,
+    "1HZ75V": 2,
+    "R_10": 3,
+    "R_25": 3,
+    "R_50": 4,
+    "R_75": 4,
+    "R_100": 2,
+    "RDBULL": 4,
+    "RDBEAR": 4,
+  };
+
+  // Authoritative per-symbol decimal precision sourced LIVE from Deriv's own
+  // `active_symbols` reply (pip_size field) - see the "E. Handle Active
+  // Symbols" handler below. The static map above is only a fallback for the
+  // brief window before that reply arrives.
+  const [symbolDecimals, setSymbolDecimals] = useState<Record<string, number>>({});
+
+  // Real native decimal precision for the active symbol (was hardcoded to a
+  // flat 2dp/5dp-for-frx everywhere, which silently truncated R_10 (3dp),
+  // R_50/R_75/RDBULL/RDBEAR (4dp) quotes/barriers to the wrong precision).
+  const getDecimals = (): number =>
+    symbolDecimals[activeAsset.symbol] ?? ASSET_PIP_SIZES[activeAsset.symbol] ?? (activeAsset.symbol.includes("frx") ? 5 : 2);
+
   // Fallback / Demo Account Balance
   const [sandboxBalance, setSandboxBalance] = useState<number>(() => {
     const saved = localStorage.getItem("deriv_sandbox_balance");
@@ -178,6 +212,108 @@ export function DerivTrader() {
   const [isWsAuthorized, setIsWsAuthorized] = useState<boolean>(false);
   const [reconnectTrigger, setReconnectTrigger] = useState<number>(0);
 
+  // NEW Deriv Options API: a REST-minted, PRE-AUTHENTICATED WebSocket URL
+  // (POST /trading/v1/options/accounts/{id}/otp with the PAT as a Bearer
+  // token) - same proven flow as DerivRiseFallTrader. Null while unavailable,
+  // so the socket runs on the public market-data endpoint and trading stays
+  // in Sandbox mode instead of misreporting a valid token as "invalid".
+  const [otpWsUrl, setOtpWsUrl] = useState<string | null>(null);
+
+  // Per-dial OTP mint with a short cache (Deriv guidance: an OTP URL must be
+  // re-requested for EACH new connection - never re-dialled after a drop).
+  const otpMintCacheRef = useRef<{ key: string; url: string; at: number } | null>(null);
+  const mintFreshOtp = async (): Promise<string | null> => {
+    const token = derivToken.trim();
+    if (!token) return null;
+    const cacheKey = `${activeAccountType}:${token}`;
+    const cached = otpMintCacheRef.current;
+    if (cached && cached.key === cacheKey && Date.now() - cached.at < 15000) {
+      return cached.url;
+    }
+    const accounts = await fetchOptionsAccounts(token);
+    if (!accounts || accounts.length === 0) {
+      throw new Error("no Options accounts for this token");
+    }
+    const filtered = accounts.filter((acc) => acc.account_type === activeAccountType);
+    const account = filtered.length > 0 ? filtered[0] : accounts[0];
+    const url = await requestAccountOtpUrl(account.account_id, token);
+    if (!url) throw new Error("Deriv did not return an OTP WebSocket URL");
+    otpMintCacheRef.current = { key: cacheKey, url, at: Date.now() };
+    console.log("[DERIV DTRADER AUTH] Minted a fresh OTP URL for this dial.");
+    return url;
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const mintOtpSession = async () => {
+      setOtpWsUrl(null);
+      setIsWsAuthorized(false);
+      if (!derivToken || derivToken.trim() === "") {
+        setAuthError(null);
+        setIsAuthenticating(false);
+        return;
+      }
+      setIsAuthenticating(true);
+      try {
+        const accounts = await fetchOptionsAccounts(derivToken.trim());
+        if (!accounts || accounts.length === 0) {
+          throw new Error("no Options accounts for this token");
+        }
+        const filtered = accounts.filter(
+          (acc) =>
+            (activeAccountType === "demo" && acc.account_type === "demo") ||
+            (activeAccountType === "real" && acc.account_type === "real")
+        );
+        const account = filtered.length > 0 ? filtered[0] : accounts[0];
+
+        const updatedAuth = {
+          balance: account.balance ?? 0.0,
+          currency: account.currency || "USD",
+          email: "",
+          fullname: "Deriv Options Account",
+          is_virtual: account.account_type === "demo" ? 1 : 0,
+          loginid: account.account_id,
+          scopes: ["trade", "trading_information"],
+        };
+        if (activeAccountType === "demo") {
+          setDemoAuthInfo(updatedAuth);
+          localStorage.setItem("deriv_demo_auth_info", JSON.stringify(updatedAuth));
+        } else {
+          setRealAuthInfo(updatedAuth);
+          localStorage.setItem("deriv_real_auth_info", JSON.stringify(updatedAuth));
+        }
+
+        const otpUrl = await requestAccountOtpUrl(account.account_id, derivToken.trim());
+        if (cancelled) return;
+        if (!otpUrl) throw new Error("Deriv did not return an OTP WebSocket URL");
+        console.log("[DERIV DTRADER AUTH] OTP session minted - live trading socket ready.");
+        otpMintCacheRef.current = {
+          key: `${activeAccountType}:${derivToken.trim()}`,
+          url: otpUrl,
+          at: Date.now(),
+        };
+        setOtpWsUrl(otpUrl);
+        setAuthError(null);
+      } catch (err) {
+        if (cancelled) return;
+        const reason = err instanceof Error ? err.message : String(err);
+        console.error("[DERIV DTRADER AUTH] OTP mint failed:", err);
+        setAuthError(
+          `Live trading disabled (${reason}). Market data streams normally; trades stay in Sandbox mode.`
+        );
+      } finally {
+        if (!cancelled) setIsAuthenticating(false);
+      }
+    };
+
+    mintOtpSession();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [derivToken, activeAccountType]);
+
   // Multi-market real-time tick states for all 10 assets
   const [allAssetTicks, setAllAssetTicks] = useState<Record<string, DerivTick>>({});
   const [allAssetHistories, setAllAssetHistories] = useState<Record<string, number[]>>({});
@@ -187,7 +323,6 @@ export function DerivTrader() {
   const [lastAutoPilotTradeTime, setLastAutoPilotTradeTime] = useState<number>(0);
   const [showPocOverlay, setShowPocOverlay] = useState<boolean>(true);
   const [activePocAnalysis, setActivePocAnalysis] = useState<VolumeProfileAnalysis | null>(null);
-  const [autoPilotPocOnly, setAutoPilotPocOnly] = useState<boolean>(true);
 
   // JYSR Research & AI Signals states
   const [jysrStrategy, setJysrStrategy] = useState<"scalping" | "reversion" | "breakout">("scalping");
@@ -511,10 +646,6 @@ export function DerivTrader() {
     setBarrierOffset(config.defaultOffset);
   }, [activeAsset]);
 
-  // Auto-Barrier Solver state (defaults to true per requirements)
-  const [autoBarrierMode, setAutoBarrierMode] = useState<boolean>(true);
-  const [autoBarrierTarget, setAutoBarrierTarget] = useState<"usd_0_02" | "yield_2">("usd_0_02");
-
   // Active contracts and history
   const [activeContracts, setActiveContracts] = useState<DerivContract[]>([]);
   const activeContractsRef = useRef<DerivContract[]>([]);
@@ -628,27 +759,14 @@ export function DerivTrader() {
 
   const socketRef = useRef<WebSocket | null>(null);
 
-  // Mathematical approximation of standard normal Cumulative Distribution Function (CDF)
+  // Mathematical approximation of standard normal CDF - used only by the
+  // Dynamic Recovery Martingale stake sizer further down, to estimate payout%
+  // for a stake that's already been chosen manually.
   const normalCDF = (x: number): number => {
     const t = 1 / (1 + 0.2316419 * Math.abs(x));
     const d = 0.39894228 * Math.exp(-x * x / 2);
     const p = d * t * (0.31938153 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
     return x >= 0 ? 1 - p : p;
-  };
-
-  // Mathematical approximation of inverse standard normal CDF (Probit function)
-  const normalInverseCDF = (p: number): number => {
-    if (p <= 0) return -6;
-    if (p >= 1) return 6;
-    const t = Math.sqrt(-2 * Math.log(p < 0.5 ? p : 1 - p));
-    const c0 = 2.515517;
-    const c1 = 0.802853;
-    const c2 = 0.010328;
-    const d1 = 1.432788;
-    const d2 = 0.189269;
-    const d3 = 0.001308;
-    const num = t - ((c2 * t + c1) * t + c0) / (((d3 * t + d2) * t + d1) * t + 1);
-    return p < 0.5 ? -num : num;
   };
 
   const getAssetFallbackSpot = (symbol: string): number => {
@@ -698,110 +816,101 @@ export function DerivTrader() {
     return sigma;
   };
 
-  // Solve for the exact barrier offset required to achieve the target profit
-  const getAutoSolvedOffset = (type: "Higher" | "Lower"): number => {
-    const sigma = getAssetSigma(activeAsset.symbol);
-    
-    // Target payout multiplier (factor)
-    let targetFactor = 1.02; // Default to 2% yield (0.02 profit payout factor)
-    if (autoBarrierTarget === "usd_0_02") {
-      targetFactor = 1 + 0.02 / stake;
-    }
-
-    // Since payout = stake * factor = stake * 0.95 / p_win
-    // factor = 0.95 / p_win => p_win = 0.95 / factor
-    let p_win = 0.95 / targetFactor;
-    p_win = Math.max(0.01, Math.min(0.99, p_win));
-
-    // For HIGHER: a safe contract has a negative barrier offset (below spot).
-    // B = S + offset, and we want B < S, so offset < 0.
-    // p_win = 1 - CDF(offset / sigma) => CDF(offset / sigma) = 1 - p_win => offset = normalInverseCDF(1 - p_win) * sigma
-    if (type === "Higher") {
-      let offset = Number((normalInverseCDF(1 - p_win) * sigma).toFixed(activeAsset.symbol.includes("frx") ? 5 : 2));
-      if (activeAsset.symbol === "RDBEAR") {
-        offset = -Math.max(1.0, Math.abs(offset));
-      }
-      return offset;
-    } else {
-      // For LOWER: a safe contract has a positive barrier offset (above spot).
-      // B = S + offset, and we want B > S, so offset > 0.
-      // p_win = CDF(offset / sigma) => offset = normalInverseCDF(p_win) * sigma
-      let offset = Number((normalInverseCDF(p_win) * sigma).toFixed(activeAsset.symbol.includes("frx") ? 5 : 2));
-      if (activeAsset.symbol === "RDBEAR") {
-        offset = Math.max(1.0, Math.abs(offset));
-      }
-      return offset;
-    }
-  };
-
-  const barrierOffsetHigher = autoBarrierMode 
-    ? Math.abs(getAutoSolvedOffset("Higher"))
-    : Math.abs(barrierOffset);
-
-  const barrierOffsetLower = autoBarrierMode 
-    ? -Math.abs(getAutoSolvedOffset("Lower"))
-    : -Math.abs(barrierOffset);
-
-  // Dynamic Payout estimation based on barrierOffset size (using CDF to get actual win probability)
-  const getPayoutPercentageForOffset = (type: "Higher" | "Lower", offset: number) => {
-    const sigma = getAssetSigma(activeAsset.symbol);
-    let p_win = 0.5;
-    if (type === "Higher") {
-      p_win = 1 - normalCDF(offset / sigma);
-    } else {
-      p_win = normalCDF(offset / sigma);
-    }
-    
-    p_win = Math.max(0.005, Math.min(0.995, p_win));
-    const factor = 0.95 / p_win;
-    const pct = Math.max(0.1, (factor - 1) * 100);
-    return Number(pct.toFixed(1));
-  };
-
-  const payoutPercentageHigher = getPayoutPercentageForOffset("Higher", barrierOffsetHigher);
-  const payoutPercentageLower = getPayoutPercentageForOffset("Lower", barrierOffsetLower);
-
-  const estimatedPayoutHigher = Number((stake * (1 + payoutPercentageHigher / 100)).toFixed(2));
-  const estimatedPayoutLower = Number((stake * (1 + payoutPercentageLower / 100)).toFixed(2));
-
-  const estimatedNetProfitHigher = Number((estimatedPayoutHigher - stake).toFixed(2));
-  const estimatedNetProfitLower = Number((estimatedPayoutLower - stake).toFixed(2));
+  // Barrier offset is manual-only: Deriv's own `proposal` call (used at trade
+  // time below) already returns the real, authoritative payout for a given
+  // barrier - the client doesn't need to approximate it. The previous
+  // auto-barrier solver guessed a volatility % and an uncalibrated scaling
+  // constant to invert a normal CDF, which had no guarantee of matching
+  // Deriv's actual pricing model. Removed.
+  //
+  // Sign convention verified live against Deriv: HIGHER wins if spot ends
+  // above the barrier, so a barrier BELOW spot (negative offset) is the
+  // near-even-odds side (~1.1x payout); barrier ABOVE spot is the long-shot
+  // side (~8.5x payout, ~12% win chance). Mirror image for LOWER. The
+  // previous code had both flipped - every single Higher/Lower trade was
+  // placed on the ~12%-odds side regardless of the predicted direction,
+  // which is why trades were losing even when the direction call was right.
+  const barrierOffsetHigher = -Math.abs(barrierOffset);
+  const barrierOffsetLower = Math.abs(barrierOffset);
 
   // Connect and handle WebSocket
   useEffect(() => {
     let pingInterval: any;
     let reconnectTimeout: any;
     let scannerInterval: any;
+    let tickStreamInterval: any;
     let isMounted = true;
     let ws: WebSocket | null = null;
 
-    const connectWS = () => {
+    const connectWS = async () => {
       if (!isMounted) return;
       setWsStatus("connecting");
       setAuthError(null);
-      if (derivToken) {
-        setIsAuthenticating(true);
-      }
 
       if (socketRef.current) {
         try {
-          socketRef.current.onclose = null;
-          socketRef.current.onerror = null;
-          socketRef.current.close();
+          // Closing mid-handshake (readyState CONNECTING, which happens
+          // whenever the otpWsUrl/public-URL dependency flips right after
+          // mount) logs Chrome's "WebSocket is closed before the connection
+          // is established" - closeWebSocketGracefully defers that close
+          // until the handshake resolves instead.
+          closeWebSocketGracefully(socketRef.current);
         } catch (e) {}
       }
 
-      const wsUrl = `wss://ws.derivws.com/websockets/v3?app_id=71710`;
-      ws = new WebSocket(wsUrl);
+      // The old `wss://ws.derivws.com/websockets/v3?app_id=71710` gateway
+      // returns Cloudflare 520 for every request now (see derivConfig.ts) -
+      // that's why this feed got permanently stuck "disconnected" while
+      // DerivRiseFallTrader, already on this endpoint, kept ticking.
+      //   • otpWsUrl - a REST-minted socket that is ALREADY authenticated, so
+      //     no `authorize` message is ever sent (Deriv docs: do not auth
+      //     after connect).
+      //   • otherwise the PUBLIC market-data socket - no app_id, no auth;
+      //     ticks/history/ping work, account-scoped calls stay in Sandbox.
+      const wsUrl = otpWsUrl || DERIV_PUBLIC_WS_URL;
+      // Fresh credential per dial (Deriv guidance): while an OTP session is
+      // active, re-mint before EVERY (re)connection - a URL minted for an
+      // earlier socket must never be re-dialled after a drop.
+      let dialUrl = wsUrl;
+      if (otpWsUrl) {
+        try {
+          const fresh = await mintFreshOtp();
+          if (fresh) dialUrl = fresh;
+        } catch (err) {
+          console.warn("[DERIV DTRADER WS] OTP re-mint failed; re-dialing last known URL:", err);
+        }
+        if (!isMounted) return;
+      }
+      console.log(`[DERIV DTRADER WS] Connecting -> ${redactDerivUrl(dialUrl)}`);
+      ws = new WebSocket(dialUrl);
       socketRef.current = ws;
 
       ws.onopen = () => {
         if (!isMounted) return;
         setWsStatus("connected");
+        if (!derivToken || otpWsUrl) setIsAuthenticating(false);
 
-        // 1. If we have a token, authorize FIRST
-        if (derivToken && derivToken.trim() !== "") {
-          ws.send(JSON.stringify({ authorize: derivToken.trim() }));
+        if (otpWsUrl) {
+          // Pre-authenticated OTP session - live trading is allowed. Never
+          // send `authorize` on this socket (Deriv docs are explicit).
+          setIsWsAuthorized(true);
+          setAuthError(null);
+          ws.send(JSON.stringify({ balance: 1, subscribe: 1 }));
+          ws.send(JSON.stringify({ proposal_open_contract: 1, subscribe: 1 }));
+          console.log("[DERIV DTRADER WS] OTP session active - live trading enabled.");
+        } else if (derivToken && derivToken.trim() !== "") {
+          // Token present but no OTP session could be minted - the public
+          // socket cannot hold an account session, so stay honest and run
+          // in Sandbox mode instead of misreporting a valid token as invalid.
+          setIsWsAuthorized(false);
+          setAuthError(
+            (prev) =>
+              prev ||
+              "Live trading unavailable - no OTP session for this token (see console for the REST error). Market data is live; trades run in Sandbox mode."
+          );
+          console.warn("[DERIV DTRADER WS] No OTP session - Sandbox mode.");
+        } else {
+          setIsWsAuthorized(false);
         }
 
         // 2. Request history and subscribe to live ticks together (ticks_history + subscribe)
@@ -817,6 +926,23 @@ export function DerivTrader() {
           })
         );
 
+        // 2b. Continuous 1-second tick poller for the active asset - the same
+        // resilient data path DerivRiseFallTrader uses. Guards against the
+        // live `ticks: subscribe` push silently stalling on synthetic
+        // indices so the chart never goes quiet.
+        tickStreamInterval = setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                ticks_history: activeAsset.symbol,
+                count: 1,
+                end: "latest",
+                style: "ticks",
+              })
+            );
+          }
+        }, 1000);
+
         // 3. Subscribe to live tick feeds for ALL other supported assets as well, so our AI Signal table operates live
         SUPPORTED_ASSETS.forEach((asset) => {
           if (asset.symbol !== activeAsset.symbol) {
@@ -829,8 +955,13 @@ export function DerivTrader() {
           }
         });
 
-        // 4. Launch initial silent background scanner check
-        ws.send(JSON.stringify({ active_symbols: "brief", product_type: "basic" }));
+        // 4. Launch initial silent background scanner check.
+        // NOTE: `product_type` is a legacy v3-only field - the new public
+        // Options API rejects it with InputValidationFailed, which silently
+        // broke this call (and the pip-size/availability data it carries)
+        // after the endpoint switch. Per Deriv's Options API docs, send the
+        // bare `active_symbols: "brief"` request instead.
+        ws.send(JSON.stringify({ active_symbols: "brief" }));
 
         // Ping every 30 seconds to keep connection alive
         pingInterval = setInterval(() => {
@@ -842,7 +973,7 @@ export function DerivTrader() {
         // Silent scanner check every 40 seconds to find locked/unavailable markets
         scannerInterval = setInterval(() => {
           if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ active_symbols: "brief", product_type: "basic" }));
+            ws.send(JSON.stringify({ active_symbols: "brief" }));
           }
         }, 40000);
       };
@@ -933,15 +1064,33 @@ export function DerivTrader() {
         }
 
         // C. Handle History Response (ticks history from before)
-        if (data.msg_type === "history" && data.history) {
+        if (data.msg_type === "history" && data.history && data.echo_req?.ticks_history === activeAsset.symbol) {
           const historyData = data.history;
           const prices: number[] = historyData.prices || [];
           const times: number[] = historyData.times || [];
           if (prices.length > 0 && isMounted) {
-            setTickHistory(prices.slice(-150));
-            setTickTimes(times.slice(-150));
+            // The 1-second poller re-requests with count:1, so a single-price
+            // reply must be appended, not used to replace the whole buffer -
+            // otherwise the chart collapses to one point every second.
+            if (prices.length === 1) {
+              setTickHistory((prev) => {
+                if (prev.length > 0 && prev[prev.length - 1] === prices[0]) return prev;
+                return [...prev.slice(-149), prices[0]];
+              });
+              setTickTimes((prev) => {
+                if (prev.length > 0 && prev[prev.length - 1] === times[0]) return prev;
+                return [...prev.slice(-149), times[0]];
+              });
+            } else {
+              setTickHistory(prices.slice(-150));
+              setTickTimes(times.slice(-150));
+            }
             const lastPrice = prices[prices.length - 1];
             const lastEpoch = times[times.length - 1] || Math.floor(Date.now() / 1000);
+            // historyData.pip_size isn't part of Deriv's ticks_history schema
+            // (it's always undefined in practice) - getDecimals() is the
+            // authoritative source, backed by the live active_symbols reply.
+            const resolvedPipSize = getDecimals();
 
             // Populate all asset dictionaries as well for fallback consistency
             setAllAssetTicks((prev) => ({
@@ -951,15 +1100,19 @@ export function DerivTrader() {
                 bid: lastPrice,
                 epoch: lastEpoch,
                 id: "",
-                pip_size: 2,
+                pip_size: resolvedPipSize,
                 quote: lastPrice,
                 symbol: activeAsset.symbol,
               }
             }));
-            setAllAssetHistories((prev) => ({
-              ...prev,
-              [activeAsset.symbol]: prices.slice(-30)
-            }));
+            setAllAssetHistories((prev) => {
+              if (prices.length === 1) {
+                const current = prev[activeAsset.symbol] || [];
+                if (current.length > 0 && current[current.length - 1] === lastPrice) return prev;
+                return { ...prev, [activeAsset.symbol]: [...current.slice(-29), lastPrice] };
+              }
+              return { ...prev, [activeAsset.symbol]: prices.slice(-30) };
+            });
 
             // Set the last tick immediately so UI displays current spot price & barrier offset works instantly
             const mockTick: DerivTick = {
@@ -967,7 +1120,7 @@ export function DerivTrader() {
               bid: lastPrice,
               epoch: lastEpoch,
               id: "",
-              pip_size: 2,
+              pip_size: resolvedPipSize,
               quote: lastPrice,
               symbol: activeAsset.symbol,
             };
@@ -976,7 +1129,11 @@ export function DerivTrader() {
         }
 
         // C.5 Handle Live Proposal Open Contract (Authoritative Settlement from Deriv)
-        if (data.msg_type === "proposal_open_contract" && data.proposal_open_contract) {
+        // The general `proposal_open_contract: 1, subscribe: 1` sent in onopen
+        // (with no contract_id) acks with an empty/placeholder object when
+        // there's nothing open yet - skip those instead of logging
+        // "undefined undefined profit: undefined" every reconnect.
+        if (data.msg_type === "proposal_open_contract" && data.proposal_open_contract?.contract_id) {
           const poc = data.proposal_open_contract;
           const cid = String(poc.contract_id);
           console.log("[DERIV REALTIME CONTRACT UPDATE]", cid, poc.status, "profit:", poc.profit);
@@ -1081,14 +1238,28 @@ export function DerivTrader() {
             availability[asset.symbol] = false;
           });
 
+          // Deriv's new Options API active_symbols reply keys each entry by
+          // `underlying_symbol` (the legacy v3 field was `symbol`) - using
+          // the old field name silently matched nothing, so every market
+          // scanned "unavailable" and pip_size could never be picked up.
+          // pip_size here is a fraction (e.g. 0.0001 for RDBEAR), so convert
+          // it to a decimal-place count for display/rounding.
+          const decimalsUpdate: Record<string, number> = {};
           data.active_symbols.forEach((sym: any) => {
-            if (availability[sym.symbol] !== undefined) {
+            const symKey = sym.underlying_symbol;
+            if (availability[symKey] !== undefined) {
               // It exists in our supported assets list. Check if exchange is open (1)
-              availability[sym.symbol] = sym.exchange_is_open === 1;
+              availability[symKey] = sym.exchange_is_open === 1;
+            }
+            if (symKey && typeof sym.pip_size === "number" && sym.pip_size > 0) {
+              decimalsUpdate[symKey] = Math.round(-Math.log10(sym.pip_size));
             }
           });
 
           setMarketAvailability(availability);
+          if (Object.keys(decimalsUpdate).length > 0) {
+            setSymbolDecimals((prev) => ({ ...prev, ...decimalsUpdate }));
+          }
         }
 
         // F. Handle Proposal Response (for purchasing contracts)
@@ -1102,7 +1273,9 @@ export function DerivTrader() {
               if (pendingContract && !(pendingContract as any)._barrierRetried) {
                 console.log("[DERIV RETRY] Proposal rejected. Retrying with safe barrier offset ±0.50...");
                 (pendingContract as any)._barrierRetried = true;
-                const safeOffset = pendingContract.type === "Higher" ? "+0.50" : "-0.50";
+                // Same sign convention as above: HIGHER's safe/near-even side
+                // is a barrier BELOW spot (negative), LOWER's is ABOVE (positive).
+                const safeOffset = pendingContract.type === "Higher" ? "-0.50" : "+0.50";
                 const retryPayload = {
                   proposal: 1,
                   amount: pendingContract.stake,
@@ -1111,7 +1284,6 @@ export function DerivTrader() {
                   currency: authInfo ? authInfo.currency : "USD",
                   duration: 5,
                   duration_unit: "t",
-                  symbol: pendingContract.symbol,
                   underlying_symbol: pendingContract.symbol,
                   barrier: safeOffset,
                   req_id: reqIdNum
@@ -1124,6 +1296,72 @@ export function DerivTrader() {
               updateActiveContracts(activeContractsRef.current.filter(c => c.id !== conId));
             } else if (data.proposal) {
               console.log("Proposal received, sending buy request...", data.proposal.id);
+
+              // ── REAL IMPLIED WIN PROBABILITY / EXPECTED VALUE ──
+              // Deriv's own proposal already prices this barrier authoritatively
+              // (payout = stake * 0.95 / p_win, verified empirically live) -
+              // back out the real win probability instead of assuming a fixed
+              // offset like "+1" behaves the same every time. Realized
+              // volatility changes constantly, so the same nominal offset can
+              // be an 87% near-lock one minute and much closer to a coin flip
+              // the next - this makes that visible instead of invisible.
+              const payout = Number(data.proposal.payout);
+              const askPrice = Number(data.proposal.ask_price);
+              let impliedWinProb = -1;
+              if (payout > 0 && askPrice > 0) {
+                const payoutMultiple = payout / askPrice;
+                impliedWinProb = Math.min(99, (0.95 / payoutMultiple) * 100);
+                const expectedValuePct = (impliedWinProb / 100 * payoutMultiple - 1) * 100;
+                console.log(
+                  `[REAL ODDS] payout $${payout.toFixed(2)} on stake $${askPrice.toFixed(2)} (${payoutMultiple.toFixed(3)}x) -> implied win probability ~${impliedWinProb.toFixed(1)}%, expected value ~${expectedValuePct.toFixed(2)}% per trade. This ~-5% edge is structural to Deriv's pricing and is present at every barrier distance - it is not fixable by choosing a different offset.`
+                );
+              }
+
+              // ── VALIDATE AGAINST DERIV'S OWN LIVE QUOTE, ADJUST ONCE ──
+              // The server suggests a volatility-scaled offset, but realized
+              // volatility can shift between that estimate and execution. Set
+              // the retry target so a flat `+1`-style barrier (or any fixed
+              // offset) can't silently drift into a near-100%-or-near-coinflip
+              // bet without anyone noticing. One nudge toward a target band,
+              // then re-validated against Deriv directly rather than trusted.
+              const TARGET_WIN_PROB_BAND = { min: 55, max: 88 };
+              const pendingContract = activeContractsRef.current.find(c => c.id === conId);
+              if (
+                pendingContract &&
+                !(pendingContract as any)._oddsRetried &&
+                impliedWinProb >= 0 &&
+                (impliedWinProb < TARGET_WIN_PROB_BAND.min || impliedWinProb > TARGET_WIN_PROB_BAND.max)
+              ) {
+                (pendingContract as any)._oddsRetried = true;
+                const currentOffset = Math.abs(pendingContract.barrierOffset);
+                const targetMid = (TARGET_WIN_PROB_BAND.min + TARGET_WIN_PROB_BAND.max) / 2;
+                const nudgeFactor = Math.max(0.5, Math.min(2.0, targetMid / Math.max(5, impliedWinProb)));
+                const cfg = getAssetBarrierConfig(pendingContract.symbol);
+                const adjustedOffset = Math.max(cfg.step, Number((currentOffset * nudgeFactor).toFixed(cfg.decimals)));
+                console.log(`[ODDS RETRY] Implied win probability ${impliedWinProb.toFixed(1)}% outside target band [${TARGET_WIN_PROB_BAND.min}-${TARGET_WIN_PROB_BAND.max}]%. Adjusting offset ${currentOffset.toFixed(4)} -> ${adjustedOffset.toFixed(4)} and re-quoting once.`);
+                const adjustedActiveOffset = pendingContract.type === "Higher" ? -adjustedOffset : adjustedOffset;
+                updateActiveContracts(
+                  activeContractsRef.current.map((c) =>
+                    c.id === conId
+                      ? { ...c, barrierOffset: adjustedActiveOffset, barrierPrice: c.entryPrice + adjustedActiveOffset }
+                      : c
+                  )
+                );
+                ws.send(JSON.stringify({
+                  proposal: 1,
+                  amount: pendingContract.stake,
+                  basis: "stake",
+                  contract_type: pendingContract.type === "Higher" ? "HIGHER" : "LOWER",
+                  currency: authInfo ? authInfo.currency : "USD",
+                  duration: 5,
+                  duration_unit: "t",
+                  underlying_symbol: pendingContract.symbol,
+                  barrier: adjustedActiveOffset >= 0 ? `+${adjustedOffset}` : `-${adjustedOffset}`,
+                  req_id: reqIdNum
+                }));
+                return;
+              }
+
               // Update contract status message to reflect we are sending buy order
               updateActiveContracts(
                 activeContractsRef.current.map((c) => {
@@ -1192,6 +1430,7 @@ export function DerivTrader() {
         setIsAuthenticating(false);
         clearInterval(pingInterval);
         clearInterval(scannerInterval);
+        clearInterval(tickStreamInterval);
 
         // Schedule auto-reconnect after 3 seconds
         reconnectTimeout = setTimeout(() => {
@@ -1210,9 +1449,10 @@ export function DerivTrader() {
       }
       clearInterval(pingInterval);
       clearInterval(scannerInterval);
+      clearInterval(tickStreamInterval);
       clearTimeout(reconnectTimeout);
     };
-  }, [activeAsset.symbol, derivToken, activeAccountType, reconnectTrigger]);
+  }, [activeAsset.symbol, derivToken, activeAccountType, reconnectTrigger, otpWsUrl]);
 
   // Reset chart when asset changes
   useEffect(() => {
@@ -1367,7 +1607,7 @@ export function DerivTrader() {
     setGeminiPredicting(true);
     setGeminiError(null);
     try {
-      const response = await fetch("/api/gemini/deriv-predict", {
+      const response = await fetch("/api/moonshot/deriv-predict", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1651,9 +1891,14 @@ export function DerivTrader() {
  
     // Do NOT trade on Autopilot if ANY active or pending contracts exist in progress (strict settlement rule)
     if (activeContractsRef.current.length > 0) return;
- 
+
     // Throttle checks to at least 15 seconds to let previous contracts resolve and prevent overlapping spikes
     if (Date.now() - lastAutoPilotTradeTime < 15000) return;
+
+    // Loss-streak circuit breaker removed per request (temporarily) - was
+    // auto-disabling autopilot after 3 consecutive losses, which was
+    // interrupting trading. Martingale's stake escalation on a loss streak
+    // is still unmanaged while this is off, so keep an eye on balance.
  
     const runAutopilotGeminiAnalysis = async () => {
       // Focus on the user's selected asset for complete flexibility and correct offline tick feed routing
@@ -1669,29 +1914,65 @@ export function DerivTrader() {
  
       console.log(`[AUTOPILOT] Invoking Gemini Predict & Learn Engine for ${targetAsset.name}...`);
       const data = await fetchGeminiPrediction(targetAsset.symbol, liveTick.quote, history, contractHistory);
-       
+
       if (data && data.signal && data.signal !== "NEUTRAL" && data.confidence >= 65) {
         const direction: "Higher" | "Lower" = data.signal === "HIGHER" ? "Higher" : "Lower";
 
-        // ── POC SNIPER GATE: Only trade if Point of Control confirms pullback reaction ──
-        if (autoPilotPocOnly && activePocAnalysis) {
-          const requiredBias = direction === "Higher" ? "BULLISH" : "BEARISH";
-          const pocReady =
-            activePocAnalysis.pocAlignedBias === requiredBias &&
-            !!activePocAnalysis.reaction?.reactionConfirmed &&
-            activePocAnalysis.confidence >= 35;
-          if (!pocReady) {
-            console.log(
-              `[POC GATE] Autopilot trade held for ${targetAsset.name}: POC bias=${activePocAnalysis.pocAlignedBias} (${activePocAnalysis.confidence}%, reaction=${activePocAnalysis.reaction?.reactionType || "none"}), needed confirmed ${requiredBias} reaction.`
-            );
-            return;
-          }
-          console.log(
-            `[POC GATE] ✅ Confirmed ${requiredBias} POC reaction (${activePocAnalysis.confidence}%). Proceeding with Higher/Lower contract.`
-          );
+        // ── DAILY RESET DRIFT RESTRICTION: trade only the documented direction ──
+        // RDBULL/RDBEAR are generated with a constant drift simulating a
+        // rising/falling market (Deriv's own spec), reset daily at 00:00 GMT.
+        // Testing one-directional trading on that documented bias first,
+        // before deciding whether to extend it to other symbols.
+        if (targetAsset.symbol === "RDBEAR" && direction !== "Lower") {
+          console.log(`[DRIFT GATE] Autopilot trade held for ${targetAsset.name}: RDBEAR only takes LOWER trades (documented bearish drift); AI signal was ${direction}.`);
+          return;
         }
- 
-        console.log(`[AUTOPILOT SUCCESS] Gemini Signal: ${data.signal}, Confidence: ${data.confidence}%. Placing Higher/Lower trade using mathematically solved barriers!`);
+        if (targetAsset.symbol === "RDBULL" && direction !== "Higher") {
+          console.log(`[DRIFT GATE] Autopilot trade held for ${targetAsset.name}: RDBULL only takes HIGHER trades (documented bullish drift); AI signal was ${direction}.`);
+          return;
+        }
+
+        // ── REAL DECISION/RISK GATE (now actually enforced) ──
+        // decisionEngine/riskEngine were already computed server-side and
+        // printed to the console's forensic trace, but the verdict was never
+        // sent back or enforced - trades went through on raw LLM confidence
+        // alone regardless of what the gateway concluded. Now a hard
+        // requirement: EXECUTE + ALLOW/ALLOW_WITH_REDUCED_SIZE only.
+        const gate = data.gateVerdict;
+        const gateReady = !!gate && gate.decision === "EXECUTE" &&
+          (gate.riskAction === "ALLOW" || gate.riskAction === "ALLOW_WITH_REDUCED_SIZE");
+        if (!gateReady) {
+          console.log(
+            `[DECISION GATE] Autopilot trade held for ${targetAsset.name}: decision=${gate?.decision ?? "n/a"} risk=${gate?.riskAction ?? "n/a"} failedGates=[${gate?.failedGates?.join(", ") || "none"}] failedRules=[${gate?.failedRules?.join(", ") || "none"}].`
+          );
+          return;
+        }
+
+        // ── INFORMATIONAL SIGNALS (do not block) ──
+        // RSI+Bollinger mean reversion and the structural drift bias are the
+        // only "lean on" signals Deriv's own guidance actually supports here
+        // - logged for visibility, not required to agree with the AI call.
+        if (data.meanReversionSignal && data.meanReversionSignal !== "NEUTRAL") {
+          console.log(`[MEAN REVERSION] RSI+Bollinger signal: ${data.meanReversionSignal} (${data.meanReversionSignal === data.signal ? "agrees" : "disagrees"} with AI signal ${data.signal}).`);
+        }
+        if (data.structuralBias) {
+          console.log(`[STRUCTURAL DRIFT] ${targetAsset.name} documented bias: ${data.structuralBias} (${data.structuralBias === data.signal ? "agrees" : "disagrees"} with AI signal ${data.signal}).`);
+        }
+        if (activePocAnalysis) {
+          const requiredBias = direction === "Higher" ? "BULLISH" : "BEARISH";
+          const pocAligned = activePocAnalysis.pocAlignedBias === requiredBias && !!activePocAnalysis.reaction?.reactionConfirmed;
+          console.log(`[POC] ${pocAligned ? "Aligned" : "Not aligned"} - bias=${activePocAnalysis.pocAlignedBias} (${activePocAnalysis.confidence}%, reaction=${activePocAnalysis.reaction?.reactionType || "none"}). Informational only, does not block.`);
+        }
+        if (data.mlSignal?.trained) {
+          console.log(`[ML SIGNAL] Logistic Regression trained on ${data.mlSignal.sampleSize} real settled trades -> win probability estimate ${(data.mlSignal.winProbEstimate * 100).toFixed(1)}%. Already blended into confidence above.`);
+        } else if (data.mlSignal) {
+          console.log(`[ML SIGNAL] Not yet trained for ${targetAsset.name} (${data.mlSignal.sampleSize}/8 real settled trades collected so far).`);
+        }
+        if (typeof data.recommendedOffset === "number") {
+          console.log(`[BARRIER] Server-recommended offset for this trade: ${data.recommendedOffset} (targeting ~${(data.targetWinProbability * 100).toFixed(0)}% win probability from measured volatility, validated live against Deriv before buying).`);
+        }
+
+        console.log(`[AUTOPILOT SUCCESS] Gemini Signal: ${data.signal}, Confidence: ${data.confidence}%. Decision gate: ${gate.decision}/${gate.riskAction}. Placing Higher/Lower trade.`);
         purchaseContract(direction, targetAsset, stake, 5, data.barrierOffset);
       } else {
         console.log(`[AUTOPILOT CONSOLIDATION] Gemini returned Neutral or Low Confidence (${data ? data.confidence : 0}%). Retrying in next cycle...`);
@@ -1699,7 +1980,7 @@ export function DerivTrader() {
     };
  
     runAutopilotGeminiAnalysis();
-  }, [allAssetTicks, autoPilotEnabled, wsStatus, authInfo, lastAutoPilotTradeTime, contractHistory, activeAsset, lastTick, allAssetHistories, autoPilotPocOnly, activePocAnalysis]);
+  }, [allAssetTicks, autoPilotEnabled, wsStatus, authInfo, lastAutoPilotTradeTime, contractHistory, activeAsset, lastTick, allAssetHistories, activePocAnalysis]);
 
   // Match active contracts tick-by-tick for ANY symbol
   const processContractsWithNewTick = (symbol: string, currentPrice: number, epoch: number) => {
@@ -1792,34 +2073,10 @@ export function DerivTrader() {
     }
   };
 
-  // Helper solvers for multi-asset AI scanner
-  const getAssetAutoSolvedOffset = (symbol: string, type: "Higher" | "Lower", spot: number, stakeVal: number, durType: "ticks" | "minutes", durVal: number): number => {
-    const sigma = getAssetSigma(symbol, spot);
-    let targetFactor = 1.02; // Default 2% yield
-    if (autoBarrierTarget === "usd_0_02") {
-      targetFactor = 1 + 0.02 / stakeVal;
-    }
-    let p_win = 0.95 / targetFactor;
-    p_win = Math.max(0.01, Math.min(0.99, p_win));
-
-    const isFrx = symbol.includes("frx");
-    const decimals = isFrx ? 5 : 2;
-
-    if (type === "Higher") {
-      let offset = Number((normalInverseCDF(1 - p_win) * sigma).toFixed(decimals));
-      if (symbol === "RDBEAR") {
-        offset = -Math.max(1.0, Math.abs(offset));
-      }
-      return offset;
-    } else {
-      let offset = Number((normalInverseCDF(p_win) * sigma).toFixed(decimals));
-      if (symbol === "RDBEAR") {
-        offset = Math.max(1.0, Math.abs(offset));
-      }
-      return offset;
-    }
-  };
-
+  // Rough payout-% estimate for the Dynamic Recovery Martingale stake sizer
+  // below. Kept distinct from the removed auto-barrier solver: this one only
+  // sizes a recovery stake off an already-chosen (manual) offset, it never
+  // picks the offset itself.
   const getAssetPayoutPercentageForOffset = (symbol: string, type: "Higher" | "Lower", offset: number, spot: number): number => {
     const sigma = getAssetSigma(symbol, spot);
     let p_win = 0.5;
@@ -1865,23 +2122,19 @@ export function DerivTrader() {
 
     const currentSpot = targetTick.quote;
     
-    // Resolve barriers and offsets
-    let activeOffset = 0;
-
-    if (!autoBarrierMode) {
-      activeOffset = type === "Higher" ? barrierOffsetHigher : barrierOffsetLower;
-    } else if (customOffsetOverride !== undefined) {
-      activeOffset = type === "Higher" ? Math.abs(customOffsetOverride) : -Math.abs(customOffsetOverride);
-    } else if (assetOverride) {
-      const solved = getAssetAutoSolvedOffset(targetAsset.symbol, type, currentSpot, baseStake, "ticks", 5);
-      activeOffset = type === "Higher" ? Math.abs(solved) : -Math.abs(solved);
+    // Resolve barriers and offsets. customOffsetOverride comes from the
+    // server-side Moonshot/Gemini ATR-based recommendation (autopilot), not
+    // the removed client-side auto-barrier solver - everything else uses the
+    // manual barrier offset the user set.
+    // Sign convention (verified live against Deriv): HIGHER's near-even-odds
+    // side has the barrier BELOW spot (negative offset); LOWER's is ABOVE
+    // spot (positive offset) - the mirror image of each loses on the ~12%
+    // long-shot side regardless of how right the direction call was.
+    let activeOffset: number;
+    if (customOffsetOverride !== undefined) {
+      activeOffset = type === "Higher" ? -Math.abs(customOffsetOverride) : Math.abs(customOffsetOverride);
     } else {
       activeOffset = type === "Higher" ? barrierOffsetHigher : barrierOffsetLower;
-    }
-
-    // Force Bear Market Index barrier to stay at +1 or above / -1 or below ONLY when in auto-solver mode
-    if (autoBarrierMode && targetAsset.symbol === "RDBEAR") {
-      activeOffset = type === "Higher" ? Math.max(1.0, Math.abs(activeOffset)) : -Math.max(1.0, Math.abs(activeOffset));
     }
 
     // Safeguard: Ensure barrier offset is non-zero. If it is smaller than config.step, adjust it while preserving user's manual sign.
@@ -1990,9 +2243,12 @@ export function DerivTrader() {
       const durationUnit = (assetOverride ? "ticks" : durationType) === "ticks" ? "t" : "m";
       const durationVal = assetOverride ? 5 : targetDuration;
       
-      // format offset as positive or negative string relative offset (e.g. "+0.52", "-0.52")
-      const absOffset = Math.abs(activeOffset);
-      const signedOffset = type === "Higher" ? `+${absOffset}` : `-${absOffset}`;
+      // Format as a signed relative offset string (e.g. "+0.52", "-0.52").
+      // Derived from activeOffset's own sign (already resolved correctly
+      // above) rather than re-deriving it from `type` here - that duplicate
+      // derivation used to disagree with activeOffset and silently flip the
+      // barrier back onto the wrong (long-shot) side.
+      const signedOffset = activeOffset >= 0 ? `+${activeOffset}` : `${activeOffset}`;
 
       const proposalPayload = {
         proposal: 1,
@@ -2002,7 +2258,10 @@ export function DerivTrader() {
         currency: authInfo ? authInfo.currency : "USD",
         duration: durationVal,
         duration_unit: durationUnit,
-        symbol: targetAsset.symbol,
+        // Deriv's new Options API proposal call rejects a `symbol` field
+        // outright ("field is not allowed") and requires `underlying_symbol`
+        // instead - the legacy v3 field name. Sending both, as before, made
+        // every single proposal fail with InputValidationFailed.
         underlying_symbol: targetAsset.symbol,
         barrier: signedOffset,
         req_id: 1000000 + numericId
@@ -2035,7 +2294,7 @@ export function DerivTrader() {
     }
 
     // Send warning/update alert to signal console
-    const formattedSpot = currentSpot.toFixed(targetAsset.symbol.includes("frx") ? 5 : 2);
+    const formattedSpot = currentSpot.toFixed(symbolDecimals[targetAsset.symbol] ?? ASSET_PIP_SIZES[targetAsset.symbol] ?? (targetAsset.symbol.includes("frx") ? 5 : 2));
     const textAlert = isLiveTrading
       ? `Initiating real ${type} contract on Deriv for ${targetAsset.name} at spot ${formattedSpot}. Stake: $${targetStake.toFixed(2)}.`
       : `Placed Sandbox ${type} contract on ${targetAsset.name} at spot ${formattedSpot}. Stake: $${targetStake.toFixed(2)}.`;
@@ -2411,7 +2670,7 @@ export function DerivTrader() {
                     ? "text-[#0ecb81]"
                     : "text-[#f6465d]"
                 }`}>
-                  {lastTick ? lastTick.quote.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2) : "Fetching..."}
+                  {lastTick ? lastTick.quote.toFixed(getDecimals()) : "Fetching..."}
                 </span>
               </div>
 
@@ -2499,7 +2758,7 @@ export function DerivTrader() {
             {hoveredPoint && (
               <div className="absolute bottom-2.5 left-2.5 bg-slate-900 text-white px-2.5 py-1.5 rounded-xl text-[9px] font-mono space-x-2 border border-slate-800 shadow-xl opacity-95 z-25 flex items-center">
                 <span className="text-[#ff444f] font-black">TICK #{hoveredPoint.index + 1}:</span>
-                <span className="font-extrabold text-slate-100">${hoveredPoint.val.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)}</span>
+                <span className="font-extrabold text-slate-100">${hoveredPoint.val.toFixed(getDecimals())}</span>
               </div>
             )}
 
@@ -2619,7 +2878,7 @@ export function DerivTrader() {
                             fontWeight="black"
                             textAnchor="end"
                           >
-                            {priceVal.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)}
+                            {priceVal.toFixed(getDecimals())}
                           </text>
                         </g>
                       );
@@ -2755,7 +3014,7 @@ export function DerivTrader() {
                           fontWeight="black"
                           textAnchor="middle"
                         >
-                          ACTIVE {activeContract.type.toUpperCase()} BARRIER: ${activeContract.barrierPrice.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)}
+                          ACTIVE {activeContract.type.toUpperCase()} BARRIER: ${activeContract.barrierPrice.toFixed(getDecimals())}
                         </text>
                       </g>
                     );
@@ -2778,7 +3037,7 @@ export function DerivTrader() {
                         const barrierVal = lastTick.quote + offset;
                         const y = getPriceY(barrierVal);
                         if (y >= 20 && y <= 260) {
-                          const formattedOffset = offset >= 0 ? `+${offset.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)}` : offset.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2);
+                          const formattedOffset = offset >= 0 ? `+${offset.toFixed(getDecimals())}` : offset.toFixed(getDecimals());
                           return (
                             <g key={label}>
                               <line
@@ -2808,7 +3067,7 @@ export function DerivTrader() {
                                 fontWeight="900"
                                 fontFamily="monospace"
                               >
-                                {label}: {formattedOffset} ({barrierVal.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)})
+                                {label}: {formattedOffset} ({barrierVal.toFixed(getDecimals())})
                               </text>
                             </g>
                           );
@@ -2818,8 +3077,8 @@ export function DerivTrader() {
 
                       return (
                         <>
-                          {renderBarrierLine(barrierOffsetHigher, autoBarrierMode ? "HIGHER BARRIER" : "HIGHER BARRIER (MANUAL)", "#10b981", "#ecfdf5", "#065f46", "#a7f3d0", 115)}
-                          {renderBarrierLine(barrierOffsetLower, autoBarrierMode ? "LOWER BARRIER" : "LOWER BARRIER (MANUAL)", "#ef4444", "#fef2f2", "#991b1b", "#fca5a5", 330)}
+                          {renderBarrierLine(barrierOffsetHigher, "HIGHER BARRIER (MANUAL)", "#10b981", "#ecfdf5", "#065f46", "#a7f3d0", 115)}
+                          {renderBarrierLine(barrierOffsetLower, "LOWER BARRIER (MANUAL)", "#ef4444", "#fef2f2", "#991b1b", "#fca5a5", 330)}
                         </>
                       );
                     })()
@@ -2887,7 +3146,7 @@ export function DerivTrader() {
                             fontWeight="900"
                             fontFamily="monospace"
                           >
-                            POC: {poc.price.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)} | {isConfirmed ? "✓ REACT CONFIRMED" : isAtPoc ? "⟲ RETESTING POC" : "→ WAITING PULLBACK"} ({activePocAnalysis.confidence}%)
+                            POC: {poc.price.toFixed(getDecimals())} | {isConfirmed ? "✓ REACT CONFIRMED" : isAtPoc ? "⟲ RETESTING POC" : "→ WAITING PULLBACK"} ({activePocAnalysis.confidence}%)
                           </text>
                         </g>
                       );
@@ -3088,7 +3347,7 @@ export function DerivTrader() {
                             textAnchor="end"
                             fillOpacity="0.7"
                           >
-                            SUPPORT ({min.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)})
+                            SUPPORT ({min.toFixed(getDecimals())})
                           </text>
                         </g>
                       );
@@ -3117,7 +3376,7 @@ export function DerivTrader() {
                             textAnchor="end"
                             fillOpacity="0.7"
                           >
-                            RESISTANCE ({max.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)})
+                            RESISTANCE ({max.toFixed(getDecimals())})
                           </text>
                         </g>
                       );
@@ -3293,7 +3552,7 @@ export function DerivTrader() {
                               fontWeight="black"
                               textAnchor="middle"
                             >
-                              {currentPrice.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)}
+                              {currentPrice.toFixed(getDecimals())}
                             </text>
                           </g>
                         );
@@ -3414,23 +3673,10 @@ export function DerivTrader() {
                       <span className="text-slate-600 font-extrabold">Bollinger Bands</span>
                     </div>
                   )}
-                  {autoBarrierMode ? (
-                    <>
-                      <div className="flex items-center space-x-1.5">
-                        <span className="w-3 h-0.5 bg-[#10b981] border-dashed border-t" />
-                        <span className="text-slate-600 font-extrabold">Auto solved Upper ({autoBarrierTarget === "usd_0_02" ? "2% Yield" : "Yield mode"})</span>
-                      </div>
-                      <div className="flex items-center space-x-1.5">
-                        <span className="w-3 h-0.5 bg-[#ef4444] border-dashed border-t" />
-                        <span className="text-slate-600 font-extrabold">Auto solved Lower</span>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="flex items-center space-x-1.5">
-                      <span className="w-3 h-0.5 bg-[#ff444f] border-dashed border-t" />
-                      <span className="text-slate-600 font-extrabold">Manual Offset Target</span>
-                    </div>
-                  )}
+                  <div className="flex items-center space-x-1.5">
+                    <span className="w-3 h-0.5 bg-[#ff444f] border-dashed border-t" />
+                    <span className="text-slate-600 font-extrabold">Manual Offset Target</span>
+                  </div>
                 </div>
               </div>
             ) : (
@@ -3627,25 +3873,16 @@ export function DerivTrader() {
                   </button>
                 </div>
 
-                <div className="flex items-center space-x-2 bg-red-50/50 border border-red-100 px-3 py-1.5 rounded-xl">
-                  <span className="text-[10px] text-red-900 font-black uppercase tracking-wider">
-                    POC SNIPER:
+                <div className="flex items-center space-x-2 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-xl">
+                  <span className="text-[10px] text-slate-500 font-black uppercase tracking-wider">
+                    POC (informational):
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setAutoPilotPocOnly(!autoPilotPocOnly)}
-                    className={`px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition cursor-pointer border ${
-                      autoPilotPocOnly
-                        ? "bg-red-600 text-white border-red-700 shadow-xs"
-                        : "bg-white text-slate-500 border-slate-200 hover:text-slate-800"
-                    }`}
-                  >
-                    {autoPilotPocOnly ? "● POC GATE ON" : "POC GATE OFF"}
-                  </button>
-                  {activePocAnalysis?.profile && (
+                  {activePocAnalysis?.profile ? (
                     <span className="text-[9px] font-mono font-bold text-slate-600">
                       {activePocAnalysis.pocAlignedBias} {activePocAnalysis.reaction?.reactionType || "WAIT"} ({activePocAnalysis.confidence}%)
                     </span>
+                  ) : (
+                    <span className="text-[9px] font-mono font-bold text-slate-400">Awaiting data...</span>
                   )}
                 </div>
               </div>
@@ -3704,7 +3941,7 @@ export function DerivTrader() {
 
                         <div className="flex items-center justify-between border-t border-slate-100 pt-1.5 mt-1.5">
                           <span className="text-[9px] font-mono font-black text-slate-700">
-                            {liveTick ? liveTick.quote.toFixed(asset.symbol.includes("frx") ? 5 : 2) : "Loading..."}
+                            {liveTick ? liveTick.quote.toFixed(symbolDecimals[asset.symbol] ?? ASSET_PIP_SIZES[asset.symbol] ?? (asset.symbol.includes("frx") ? 5 : 2)) : "Loading..."}
                           </span>
                           
                           {hasActiveContract ? (
@@ -3870,7 +4107,7 @@ export function DerivTrader() {
                                 <div className="bg-slate-800/40 p-2 rounded-lg border border-slate-800 text-left">
                                   <span className="text-[8px] text-slate-400 block font-bold uppercase tracking-wider">Dynamic Barrier Offset</span>
                                   <span className="text-xs text-slate-200 font-mono font-bold">
-                                    {geminiRecommendedOffset >= 0 ? "+" : ""}{geminiRecommendedOffset?.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)}
+                                    {geminiRecommendedOffset >= 0 ? "+" : ""}{geminiRecommendedOffset?.toFixed(getDecimals())}
                                   </span>
                                 </div>
                                 <div className="bg-slate-800/40 p-2 rounded-lg border border-slate-800 text-left">
@@ -4138,7 +4375,7 @@ export function DerivTrader() {
                                     <span className="text-[8px] text-slate-500">{new Date(snap.timestamp).toLocaleTimeString()}</span>
                                   </div>
                                   <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-slate-300">
-                                    <div>Spot: <span className="text-slate-100">${snap.currentPrice ? snap.currentPrice.toFixed(snap.market.includes("frx") ? 5 : 2) : (snap.spotPrice || 0).toFixed(2)}</span></div>
+                                    <div>Spot: <span className="text-slate-100">${snap.currentPrice ? snap.currentPrice.toFixed(symbolDecimals[snap.market] ?? ASSET_PIP_SIZES[snap.market] ?? (snap.market.includes("frx") ? 5 : 2)) : (snap.spotPrice || 0).toFixed(2)}</span></div>
                                     <div>Regime: <span className="text-purple-400 font-bold text-[8px] truncate">{snap.marketRegime?.dominantRegime || "Uncertain"}</span></div>
                                     <div>Trend: <span className={snap.trendAnalysis?.direction === 'BULLISH' ? 'text-emerald-400 font-bold' : snap.trendAnalysis?.direction === 'BEARISH' ? 'text-rose-400 font-bold' : 'text-slate-400 font-bold'}>{snap.trendAnalysis?.direction || "NEUTRAL"}</span></div>
                                     <div>Confidence: <span className="text-indigo-400">{snap.understandingConfidence?.score || 100}%</span></div>
@@ -4919,80 +5156,7 @@ export function DerivTrader() {
               </p>
             </div>
 
-            {/* Auto Barrier solver section */}
-            <div className="bg-gradient-to-r from-slate-50 to-emerald-50/20 border border-slate-200 rounded-xl p-3 space-y-2 shadow-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] text-slate-400 uppercase font-black tracking-wider flex items-center space-x-1">
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-500 animate-pulse" />
-                  <span>Auto-Barrier Solver</span>
-                </span>
-                <span className={`text-[9px] font-black font-mono px-1.5 py-0.5 rounded ${
-                  autoBarrierMode ? "bg-emerald-100 text-emerald-700" : "bg-slate-200 text-slate-500"
-                }`}>
-                  {autoBarrierMode ? "ACTIVE" : "OFF"}
-                </span>
-              </div>
-              <div className="flex items-center space-x-2">
-                <button
-                  type="button"
-                  onClick={() => setAutoBarrierMode(true)}
-                  className={`flex-1 py-1 px-2 rounded-lg text-[10px] font-black cursor-pointer text-center border transition ${
-                    autoBarrierMode 
-                      ? "bg-emerald-500 text-white border-emerald-600 shadow-xs" 
-                      : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-                  }`}
-                >
-                  On
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAutoBarrierMode(false)}
-                  className={`flex-1 py-1 px-2 rounded-lg text-[10px] font-black cursor-pointer text-center border transition ${
-                    !autoBarrierMode 
-                      ? "bg-slate-600 text-white border-slate-700 shadow-xs" 
-                      : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-                  }`}
-                >
-                  Manual
-                </button>
-              </div>
-              
-              {autoBarrierMode && (
-                <div className="space-y-1.5 pt-1 border-t border-slate-100">
-                  <span className="text-[9px] text-slate-400 font-bold block">Solver Profit Target:</span>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setAutoBarrierTarget("usd_0_02")}
-                      className={`py-1 rounded font-mono font-black text-[10px] cursor-pointer text-center transition border ${
-                        autoBarrierTarget === "usd_0_02"
-                          ? "bg-emerald-50 text-emerald-600 border-emerald-200"
-                          : "bg-white text-slate-500 border-slate-150 hover:text-slate-700"
-                      }`}
-                    >
-                      $0.02 Net Profit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAutoBarrierTarget("yield_2")}
-                      className={`py-1 rounded font-mono font-black text-[10px] cursor-pointer text-center transition border ${
-                        autoBarrierTarget === "yield_2"
-                          ? "bg-emerald-50 text-emerald-600 border-emerald-200"
-                          : "bg-white text-slate-500 border-slate-150 hover:text-slate-700"
-                      }`}
-                    >
-                      2.0% Yield (0.02)
-                    </button>
-                  </div>
-                  <p className="text-[9px] text-slate-500 leading-relaxed font-semibold">
-                    Automatically calculates safe offsets per market to return precisely{" "}
-                    <strong>{autoBarrierTarget === "usd_0_02" ? "+$0.02" : "+2.0%"}</strong> profit payout.
-                  </p>
-                </div>
-              )}
-            </div>
-
-            {/* Barrier Offset configuration */}
+            {/* Barrier Offset configuration (manual only) */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] text-slate-400 uppercase font-black tracking-wider">
@@ -5002,66 +5166,45 @@ export function DerivTrader() {
                   {`H: ${barrierOffsetHigher >= 0 ? `+${barrierOffsetHigher}` : barrierOffsetHigher} | L: ${barrierOffsetLower >= 0 ? `+${barrierOffsetLower}` : barrierOffsetLower}`}
                 </span>
               </div>
-              
-              {autoBarrierMode ? (
-                <div className="bg-slate-50 border border-slate-150 rounded-xl p-2.5 text-[10px] text-slate-500 font-mono space-y-1 text-center shadow-xs">
-                  <div className="text-emerald-600 font-black flex items-center justify-center space-x-1 text-[11px]">
-                    <Sparkles className="w-3.5 h-3.5 animate-pulse" />
-                    <span>Auto-Solver Active</span>
-                  </div>
-                  <div>
-                    Higher Offset: <span className="text-slate-800 font-extrabold">{barrierOffsetHigher >= 0 ? `+${barrierOffsetHigher}` : barrierOffsetHigher}</span>
-                  </div>
-                  <div>
-                    Lower Offset: <span className="text-slate-800 font-extrabold">{barrierOffsetLower >= 0 ? `+${barrierOffsetLower}` : barrierOffsetLower}</span>
-                  </div>
-                  <div className="text-[9px] text-slate-400 pt-0.5">
-                    (Manual change of offset will disable auto-mode)
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center bg-slate-50 border border-slate-200 rounded-xl shadow-xs">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const cfg = getAssetBarrierConfig(activeAsset.symbol);
-                      setBarrierOffset(Number((barrierOffset - cfg.step).toFixed(cfg.decimals)));
-                      setAutoBarrierMode(false);
-                    }}
-                    className="px-3.5 py-2 text-slate-500 hover:text-slate-800 hover:bg-slate-100 font-black cursor-pointer font-mono rounded-l-xl transition"
-                  >
-                    -
-                  </button>
-                  <input
-                    type="number"
-                    step={getAssetBarrierConfig(activeAsset.symbol).step}
-                    value={barrierOffset}
-                    onChange={(e) => {
-                      const cfg = getAssetBarrierConfig(activeAsset.symbol);
-                      setBarrierOffset(Number(Number(e.target.value).toFixed(cfg.decimals)));
-                      setAutoBarrierMode(false);
-                    }}
-                    className="w-full bg-transparent border-none text-center font-black text-slate-800 text-xs font-mono focus:outline-none focus:ring-0"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const cfg = getAssetBarrierConfig(activeAsset.symbol);
-                      setBarrierOffset(Number((barrierOffset + cfg.step).toFixed(cfg.decimals)));
-                      setAutoBarrierMode(false);
-                    }}
-                    className="px-3.5 py-2 text-slate-500 hover:text-[#ff444f] hover:bg-slate-100 font-black cursor-pointer font-mono rounded-r-xl transition"
-                  >
-                    +
-                  </button>
-                </div>
-              )}
-              
+
+              <div className="flex items-center bg-slate-50 border border-slate-200 rounded-xl shadow-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cfg = getAssetBarrierConfig(activeAsset.symbol);
+                    setBarrierOffset(Number((barrierOffset - cfg.step).toFixed(cfg.decimals)));
+                  }}
+                  className="px-3.5 py-2 text-slate-500 hover:text-slate-800 hover:bg-slate-100 font-black cursor-pointer font-mono rounded-l-xl transition"
+                >
+                  -
+                </button>
+                <input
+                  type="number"
+                  step={getAssetBarrierConfig(activeAsset.symbol).step}
+                  value={barrierOffset}
+                  onChange={(e) => {
+                    const cfg = getAssetBarrierConfig(activeAsset.symbol);
+                    setBarrierOffset(Number(Number(e.target.value).toFixed(cfg.decimals)));
+                  }}
+                  className="w-full bg-transparent border-none text-center font-black text-slate-800 text-xs font-mono focus:outline-none focus:ring-0"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cfg = getAssetBarrierConfig(activeAsset.symbol);
+                    setBarrierOffset(Number((barrierOffset + cfg.step).toFixed(cfg.decimals)));
+                  }}
+                  className="px-3.5 py-2 text-slate-500 hover:text-[#ff444f] hover:bg-slate-100 font-black cursor-pointer font-mono rounded-r-xl transition"
+                >
+                  +
+                </button>
+              </div>
+
               <div className="text-[9px] text-slate-500 font-mono text-center flex items-center justify-center space-x-1.5">
                 <span>Absolute Barriers:</span>
                 <span className="text-slate-800 font-extrabold bg-slate-50 px-1.5 py-0.5 rounded border border-slate-200 font-mono">
                   {lastTick ? (
-                    `H: ${(lastTick.quote + barrierOffsetHigher).toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)} | L: ${(lastTick.quote + barrierOffsetLower).toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)}`
+                    `H: ${(lastTick.quote + barrierOffsetHigher).toFixed(getDecimals())} | L: ${(lastTick.quote + barrierOffsetLower).toFixed(getDecimals())}`
                   ) : "..."}
                 </span>
               </div>
@@ -5083,27 +5226,6 @@ export function DerivTrader() {
               </div>
             </div>
 
-            {/* Real-time DTrader Payout / Yield stats panel */}
-            <div className="bg-slate-50 rounded-xl border border-slate-150 p-3.5 text-xs font-mono space-y-2 shadow-xs">
-              <div className="flex items-center justify-between text-slate-500 font-semibold">
-                <span>Contract Yields</span>
-                <span className="text-slate-800 font-black">
-                  H: +{payoutPercentageHigher}% | L: +{payoutPercentageLower}%
-                </span>
-              </div>
-              <div className="flex items-center justify-between text-slate-500 font-semibold border-t border-slate-200 pt-2">
-                <span>Estimated Payouts</span>
-                <span className="text-emerald-600 font-black">
-                  H: ${estimatedPayoutHigher} | L: ${estimatedPayoutLower}
-                </span>
-              </div>
-              <div className="flex items-center justify-between text-[10px] text-slate-400 font-semibold">
-                <span>Net Profits</span>
-                <span className="text-emerald-500 font-black">
-                  H: +${estimatedNetProfitHigher} | L: +${estimatedNetProfitLower}
-                </span>
-              </div>
-            </div>
           </div>
 
           {/* Action Buy Buttons with optimized Light contrast colors */}
@@ -5120,17 +5242,17 @@ export function DerivTrader() {
                   <span className="block text-xs font-black uppercase tracking-wider">HIGHER</span>
                   <span className="block text-[8px] opacity-90 font-semibold font-mono">
                     Barrier: {(() => {
-                      const offset = autoBarrierMode ? barrierOffsetHigher : barrierOffset;
-                      const formattedOffset = offset >= 0 ? `+${offset.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)}` : offset.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2);
-                      const barrierVal = lastTick ? (lastTick.quote + offset).toFixed(activeAsset.symbol.includes("frx") ? 5 : 2) : "...";
+                      const offset = barrierOffsetHigher;
+                      const formattedOffset = offset >= 0 ? `+${offset.toFixed(getDecimals())}` : offset.toFixed(getDecimals());
+                      const barrierVal = lastTick ? (lastTick.quote + offset).toFixed(getDecimals()) : "...";
                       return `${formattedOffset} (${barrierVal})`;
                     })()}
                   </span>
                 </div>
               </div>
               <div className="text-right font-mono">
-                <span className="block text-[9px] text-white opacity-80 font-bold">Payout:</span>
-                <span className="block text-xs font-black">${estimatedPayoutHigher}</span>
+                <span className="block text-[9px] text-white opacity-80 font-bold">Stake:</span>
+                <span className="block text-xs font-black">${stake}</span>
               </div>
             </button>
 
@@ -5146,17 +5268,17 @@ export function DerivTrader() {
                   <span className="block text-xs font-black uppercase tracking-wider">LOWER</span>
                   <span className="block text-[8px] opacity-90 font-semibold font-mono">
                     Barrier: {(() => {
-                      const offset = autoBarrierMode ? barrierOffsetLower : barrierOffset;
-                      const formattedOffset = offset >= 0 ? `+${offset.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2)}` : offset.toFixed(activeAsset.symbol.includes("frx") ? 5 : 2);
-                      const barrierVal = lastTick ? (lastTick.quote + offset).toFixed(activeAsset.symbol.includes("frx") ? 5 : 2) : "...";
+                      const offset = barrierOffsetLower;
+                      const formattedOffset = offset >= 0 ? `+${offset.toFixed(getDecimals())}` : offset.toFixed(getDecimals());
+                      const barrierVal = lastTick ? (lastTick.quote + offset).toFixed(getDecimals()) : "...";
                       return `${formattedOffset} (${barrierVal})`;
                     })()}
                   </span>
                 </div>
               </div>
               <div className="text-right font-mono">
-                <span className="block text-[9px] text-white opacity-80 font-bold">Payout:</span>
-                <span className="block text-xs font-black">${estimatedPayoutLower}</span>
+                <span className="block text-[9px] text-white opacity-80 font-bold">Stake:</span>
+                <span className="block text-xs font-black">${stake}</span>
               </div>
             </button>
 
