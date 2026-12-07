@@ -61,6 +61,37 @@ async function derivRestError(res: Response, what: string): Promise<Error> {
 // Re-exported here so existing imports keep working.
 export { DERIV_APP_ID, DERIV_PUBLIC_WS_URL };
 
+/**
+ * Retry wrapper for Deriv's REST endpoints (accounts list, OTP mint). Observed
+ * live: these occasionally fail with a browser-level "CORS policy" / "Failed
+ * to fetch" error that the ACTUAL same endpoint succeeds against moments
+ * later - the signature of a transient throttle response coming back without
+ * CORS headers (which the browser can only ever report as an opaque network
+ * failure, never the real status code). Retries ONLY on that network-level
+ * failure (fetch() throwing) with short backoff; a real HTTP error response
+ * (bad token, bad App ID) still fails immediately - retrying that would just
+ * delay a failure that's never going to change.
+ */
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  attempts: number = 3,
+  backoffMs: number[] = [600, 1800],
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, backoffMs[i] ?? 1800));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 export interface DerivOptionAccount {
   account_id: string;
   account_type?: "demo" | "real";
@@ -96,7 +127,7 @@ export async function fetchOptionsAccounts(bearerToken: string): Promise<DerivOp
   // Rise/Fall mint effect / mintFreshOtp), where the message lands in authError.
   let res: Response;
   try {
-    res = await fetch(`${DERIV_REST_BASE_URL}/trading/v1/options/accounts`, {
+    res = await fetchWithRetry(`${DERIV_REST_BASE_URL}/trading/v1/options/accounts`, {
       method: "GET",
       headers: {
         "Deriv-App-ID": DERIV_APP_ID,
@@ -140,7 +171,7 @@ export async function requestAccountOtpUrl(accountId: string, bearerToken: strin
   // wrong App ID, expired account) into the same generic "no OTP" message.
   let res: Response;
   try {
-    res = await fetch(`${DERIV_REST_BASE_URL}/trading/v1/options/accounts/${encodeURIComponent(accountId)}/otp`, {
+    res = await fetchWithRetry(`${DERIV_REST_BASE_URL}/trading/v1/options/accounts/${encodeURIComponent(accountId)}/otp`, {
       method: "POST",
       headers: {
         "Deriv-App-ID": DERIV_APP_ID,

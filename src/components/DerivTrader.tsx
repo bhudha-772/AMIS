@@ -227,7 +227,11 @@ export function DerivTrader() {
     if (!token) return null;
     const cacheKey = `${activeAccountType}:${token}`;
     const cached = otpMintCacheRef.current;
-    if (cached && cached.key === cacheKey && Date.now() - cached.at < 15000) {
+    // 90s, not the OTP's full 120s validity (see DerivAccumulatorTrader for
+    // the full rationale - was 15s, re-minting too often across multiple
+    // trader pages for the same account is a plausible source of the
+    // throttling that showed up as "CORS" failures in the console).
+    if (cached && cached.key === cacheKey && Date.now() - cached.at < 90000) {
       return cached.url;
     }
     const accounts = await fetchOptionsAccounts(token);
@@ -840,6 +844,7 @@ export function DerivTrader() {
     let tickStreamInterval: any;
     let isMounted = true;
     let ws: WebSocket | null = null;
+    let reconnectAttempts = 0;
 
     const connectWS = async () => {
       if (!isMounted) return;
@@ -887,6 +892,7 @@ export function DerivTrader() {
       ws.onopen = () => {
         if (!isMounted) return;
         setWsStatus("connected");
+        reconnectAttempts = 0;
         if (!derivToken || otpWsUrl) setIsAuthenticating(false);
 
         if (otpWsUrl) {
@@ -1431,11 +1437,24 @@ export function DerivTrader() {
         clearInterval(scannerInterval);
         clearInterval(tickStreamInterval);
 
-        // Schedule auto-reconnect after 3 seconds
+        // Invalidate the OTP cache so the next dial mints a fresh URL
+        // instead of reusing one that just failed - the 90s cache exists to
+        // cut down on REST calls on healthy reconnects, but reusing a URL
+        // that JUST failed for up to 90s would just redial the same bad
+        // credential over and over.
+        if (otpWsUrl) otpMintCacheRef.current = null;
+
+        // Schedule auto-reconnect with exponential backoff (same formula as
+        // the shared DerivWSContext) - a flat 3s retry forever meant that
+        // when the OTP endpoint was under load from other trader pages
+        // authenticating the same account, this kept re-minting and
+        // re-dialing in lockstep every 3s, compounding the problem.
+        const delay = Math.max(2000, Math.min(2000 * Math.pow(2, reconnectAttempts), 30000));
+        reconnectAttempts += 1;
+        console.warn(`[DERIV WS] Closed - reconnect attempt ${reconnectAttempts} in ${delay}ms`);
         reconnectTimeout = setTimeout(() => {
-          console.log("Attempting to reconnect to Deriv WS...");
           connectWS();
-        }, 3000);
+        }, delay);
       };
     };
 

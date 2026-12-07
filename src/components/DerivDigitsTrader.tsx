@@ -350,7 +350,11 @@ export function DerivDigitsTrader() {
     if (!token) return null;
     const cacheKey = `${activeAccountType}:${token}`;
     const cached = otpMintCacheRef.current;
-    if (cached && cached.key === cacheKey && Date.now() - cached.at < 15000) {
+    // 90s, not the OTP's full 120s validity (see DerivAccumulatorTrader for
+    // the full rationale - was 15s, re-minting too often across multiple
+    // trader pages for the same account is a plausible source of the
+    // throttling that showed up as "CORS" failures in the console).
+    if (cached && cached.key === cacheKey && Date.now() - cached.at < 90000) {
       return cached.url;
     }
     const accounts = await fetchOptionsAccounts(token);
@@ -445,6 +449,7 @@ export function DerivDigitsTrader() {
     let reconnectTimeout: ReturnType<typeof setTimeout>;
     let proposalInterval: ReturnType<typeof setInterval>;
     let isMounted = true;
+    let reconnectAttempts = 0;
 
     const buildProposalPayload = () => {
       const payload: Record<string, unknown> = {
@@ -691,6 +696,7 @@ export function DerivDigitsTrader() {
       ws.onopen = () => {
         if (!isMounted) return;
         setWsStatus("connected");
+        reconnectAttempts = 0;
         setIsBuying(false);
         if (!otpWsUrl && derivToken && derivToken.trim() !== "") {
           ws.send(JSON.stringify({ authorize: derivToken }));
@@ -732,9 +738,15 @@ export function DerivDigitsTrader() {
         // instead of reusing one that just failed.
         otpMintCacheRef.current = null;
         setWsStatus("disconnected");
+        // Exponential backoff (same formula as the shared DerivWSContext) -
+        // a flat 3s retry forever meant repeated failures redialed just as
+        // fast as the first one, compounding load on Deriv's OTP endpoint
+        // instead of easing off.
+        const delay = Math.max(2000, Math.min(2000 * Math.pow(2, reconnectAttempts), 30000));
+        reconnectAttempts += 1;
         reconnectTimeout = setTimeout(() => {
           if (isMounted) connectWS();
-        }, 3000);
+        }, delay);
       };
 
       ws.onerror = () => {

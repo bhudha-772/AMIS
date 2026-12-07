@@ -217,7 +217,11 @@ export function DerivRiseFallTrader() {
     if (!token) return null;
     const cacheKey = `${activeAccountType}:${token}`;
     const cached = otpMintCacheRef.current;
-    if (cached && cached.key === cacheKey && Date.now() - cached.at < 15000) {
+    // 90s, not the OTP's full 120s validity (see DerivAccumulatorTrader for
+    // the full rationale - was 15s, re-minting too often across multiple
+    // trader pages for the same account is a plausible source of the
+    // throttling that showed up as "CORS" failures in the console).
+    if (cached && cached.key === cacheKey && Date.now() - cached.at < 90000) {
       return cached.url;
     }
     const accounts = await fetchOptionsAccounts(token);
@@ -616,6 +620,11 @@ export function DerivRiseFallTrader() {
       ws.onclose = () => {
         if (!isMounted) return;
         setWsStatus("disconnected");
+        // Invalidate the OTP cache so the next dial mints a fresh URL
+        // instead of reusing one that just failed - the 90s cache exists to
+        // cut down on REST calls on healthy reconnects, but reusing a URL
+        // that JUST failed would just redial the same bad credential.
+        if (otpWsUrl) otpMintCacheRef.current = null;
         // Background retry: re-run this effect 60s later so the trader
         // self-heals after a Deriv gateway outage (the endpoint can return
         // 520 for minutes at a time) instead of staying dead until a manual

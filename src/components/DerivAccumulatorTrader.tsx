@@ -131,6 +131,14 @@ const WILSON_Z = 1.2816;
 // Require the Wilson-adjusted EV to clear this fraction of stake before
 // treating it as a real edge rather than noise sitting near zero.
 const MIN_EV_MARGIN_FRACTION = 0.0015;
+// NOTE: a fixed-dollar take-profit cap was tried and reverted - confirmed
+// live that it made every one of the 10 supported symbols unfavorable at
+// once, because the real edges that exist right now specifically depend on
+// holding 2+ ticks (survival stays ~98%+ for one extra tick, which roughly
+// doubles the payout for almost no added risk). Capping the payout without
+// also reducing the hold-length requirement removes the reward that made
+// the longer hold worth it, with nothing to replace it. Left uncapped: the
+// model picks whichever hold-length has the best real expected value.
 
 function wilsonLowerBound(successes: number, n: number, z: number = WILSON_Z): number {
   if (n === 0) return 0;
@@ -177,9 +185,9 @@ function computeAccuStrategyStats(
     ev: number;
   } | null = null;
   for (let k = 1; k <= maxK; k++) {
+    const targetProfit = stake * (Math.pow(1 + growthRate, k) - 1);
     const survived = ticksStayedIn.filter((t) => t >= k).length;
     const wilsonSurvival = wilsonLowerBound(survived, n);
-    const targetProfit = stake * (Math.pow(1 + growthRate, k) - 1);
     const ev = wilsonSurvival * targetProfit - (1 - wilsonSurvival) * stake;
     if (!best || ev > best.ev) {
       best = { k, rawSurvival: survived / n, wilsonSurvival, targetProfit, ev };
@@ -314,6 +322,13 @@ export function DerivAccumulatorTrader() {
   // real buy get their outcome filled in once the contract settles - a real,
   // transparent record of predicted vs. actual, not a cosmetic "learning" UI.
   const [autoPilotLog, setAutoPilotLog] = useState<AutopilotLogEntry[]>([]);
+  // Cross-market scan: the autopilot only ever gets to analyze whichever
+  // single symbol happens to be charted via the normal poller. Confirmed
+  // live that a given symbol can easily show negative EV while OTHER
+  // supported symbols, same instant, show a real positive edge - so
+  // "trade automatically by itself" requires scanning all of them, not
+  // waiting for the user to manually find the right one.
+  const [scanResults, setScanResults] = useState<Record<string, ReturnType<typeof computeAccuStrategyStats>>>({});
   const autoPilotLogIdRef = useRef(0);
   const pendingAutoPilotLogIdRef = useRef<number | null>(null);
   const autoPilotEvaluatedProposalIdRef = useRef<string | null>(null);
@@ -413,7 +428,13 @@ export function DerivAccumulatorTrader() {
     if (!token) return null;
     const cacheKey = `${activeAccountType}:${token}`;
     const cached = otpMintCacheRef.current;
-    if (cached && cached.key === cacheKey && Date.now() - cached.at < 15000) {
+    // 90s, not the OTP's full 120s validity - leaves margin for network
+    // latency on the WS dial itself. Was 15s, which meant any component
+    // re-minting on every reconnect (as this one does) could hit Deriv's
+    // OTP REST endpoint several times a minute; combined with OTHER trader
+    // pages doing the same for the same account, that's a plausible source
+    // of the throttling that showed up as "CORS" failures in the console.
+    if (cached && cached.key === cacheKey && Date.now() - cached.at < 90000) {
       return cached.url;
     }
     const accounts = await fetchOptionsAccounts(token);
@@ -508,6 +529,14 @@ export function DerivAccumulatorTrader() {
     let pingInterval: ReturnType<typeof setInterval>;
     let reconnectTimeout: ReturnType<typeof setTimeout>;
     let isMounted = true;
+    // Consecutive-failure counter for exponential backoff (same formula as
+    // the shared DerivWSContext). A flat 3s retry forever meant that when
+    // the OTP endpoint was already under load from other trader pages
+    // authenticating the same account, this component kept re-minting and
+    // re-dialing in lockstep every 3s, compounding rather than easing the
+    // problem. Backing off further on each consecutive failure, with a
+    // 30s ceiling, gives Deriv's side room to recover instead.
+    let reconnectAttempts = 0;
 
     // --- Message router (reads refs/state setters; stable across re-renders) ---
     const handleMessage = (data: any) => {
@@ -611,6 +640,21 @@ export function DerivAccumulatorTrader() {
         // against a live Deriv response) - only echo_req echoes back the
         // request we sent, so that's what must be checked instead.
         if ((data.echo_req?.contract_type || "") !== "ACCU") return;
+        const reqSymbol = data.echo_req?.underlying_symbol;
+        const ticksStayedIn: number[] = Array.isArray(details.ticks_stayed_in)
+          ? details.ticks_stayed_in
+          : [];
+        if (reqSymbol && reqSymbol !== activeAssetRef.current.symbol) {
+          // Response to the autopilot's cross-market scan (see below), not the
+          // currently-charted symbol - score it and store it, don't touch the
+          // tradeable `proposal` state at all.
+          const reqGrowthRate = Number(data.echo_req?.growth_rate);
+          if (Number.isFinite(reqGrowthRate) && ticksStayedIn.length > 0) {
+            const scanStats = computeAccuStrategyStats(ticksStayedIn, reqGrowthRate, stakeRef.current);
+            setScanResults((prev) => ({ ...prev, [reqSymbol]: scanStats }));
+          }
+          return;
+        }
         setProposal({
           id: p.id,
           ask_price: Number(p.ask_price),
@@ -624,7 +668,7 @@ export function DerivAccumulatorTrader() {
             : "",
           highBarrier: details.high_barrier ?? "",
           lowBarrier: details.low_barrier ?? "",
-          ticksStayedIn: Array.isArray(details.ticks_stayed_in) ? details.ticks_stayed_in : [],
+          ticksStayedIn,
         });
       }
 
@@ -718,6 +762,14 @@ export function DerivAccumulatorTrader() {
             },
             ...c,
           ]);
+          // Settlement never cleared `openContract` back to null - every
+          // autopilot effect (poller, scanner, evaluate-and-buy) gates on
+          // `!openContract`, so the very first settled trade permanently
+          // froze the whole pipeline: it predicted, won/lost, then just
+          // stopped. This is the actual fix for that.
+          setOpenContract((prev) =>
+            prev && prev.contractId === poc.contract_id ? null : prev,
+          );
           const fp = Number(poc.profit ?? 0);
           addToast(
             fp >= 0
@@ -764,6 +816,7 @@ export function DerivAccumulatorTrader() {
       ws.onopen = () => {
         if (!isMounted) return;
         setWsStatus("connected");
+        reconnectAttempts = 0;
 
         // OTP socket is already authenticated — never send `authorize` on it.
         // The public socket can't hold an account session, so trading stays in
@@ -811,10 +864,20 @@ export function DerivAccumulatorTrader() {
       ws.onclose = () => {
         if (!isMounted) return;
         clearInterval(pingInterval);
+        // Invalidate the OTP cache so the next dial mints a fresh URL instead
+        // of reusing one that just failed - the 90s cache (below) exists to
+        // cut down on REST calls on healthy reconnects, but reusing a URL
+        // that JUST failed for up to 90s would just redial the same bad
+        // credential over and over (this matches what showed up in testing:
+        // the identical short otp value failing on every attempt).
+        if (otpWsUrl) otpMintCacheRef.current = null;
         setWsStatus("disconnected");
+        const delay = Math.max(2000, Math.min(2000 * Math.pow(2, reconnectAttempts), 30000));
+        reconnectAttempts += 1;
+        console.warn(`[DERIV ACCU WS] Closed - reconnect attempt ${reconnectAttempts} in ${delay}ms`);
         reconnectTimeout = setTimeout(() => {
           if (isMounted) connectWS();
-        }, 3000);
+        }, delay);
       };
 
       ws.onerror = () => {
@@ -895,6 +958,64 @@ export function DerivAccumulatorTrader() {
     if (!autoPilotEnabled) return;
     if (growthRate !== autoPilotGrowthRate) setGrowthRate(autoPilotGrowthRate);
   }, [autoPilotEnabled, autoPilotGrowthRate, growthRate]);
+
+  // Cross-market scanner: every ~4s, one-shot-request every OTHER supported
+  // symbol (the currently-charted one is already covered by the normal
+  // poller) at the autopilot's growth rate, purely to score them - these
+  // never touch `proposal`/buy, see the echo_req routing in the message
+  // handler above.
+  useEffect(() => {
+    if (!autoPilotEnabled || openContract) return;
+    const sock = socketRef.current;
+    if (!isWsAuthorized || wsStatus !== "connected" || !sock) return;
+
+    const scanOthers = () => {
+      if (sock.readyState !== WebSocket.OPEN) return;
+      for (const asset of SUPPORTED_ASSETS) {
+        if (asset.symbol === activeAssetRef.current.symbol) continue;
+        sock.send(
+          JSON.stringify({
+            proposal: 1,
+            amount: stakeRef.current,
+            basis: "stake",
+            contract_type: "ACCU",
+            currency: "USD",
+            underlying_symbol: asset.symbol,
+            growth_rate: autoPilotGrowthRate,
+          }),
+        );
+      }
+    };
+
+    scanOthers();
+    const scanInterval = setInterval(scanOthers, 4000);
+    return () => clearInterval(scanInterval);
+  }, [autoPilotEnabled, autoPilotGrowthRate, openContract, isWsAuthorized, wsStatus]);
+
+  // When a scanned market shows a clearly favorable edge and the currently
+  // charted one doesn't, switch to it - this is what makes the autopilot
+  // actually autonomous instead of requiring the user to manually hunt for
+  // whichever symbol happens to have an edge right now.
+  useEffect(() => {
+    if (!autoPilotEnabled || openContract || isBuying) return;
+    if (autoPilotLastCheck?.favorable) return; // already found a trade on the charted symbol
+    let bestSymbol: string | null = null;
+    let bestEv = stakeRef.current * MIN_EV_MARGIN_FRACTION;
+    for (const [sym, stats] of Object.entries(scanResults)) {
+      if (stats.favorable && stats.ev > bestEv) {
+        bestEv = stats.ev;
+        bestSymbol = sym;
+      }
+    }
+    if (bestSymbol && bestSymbol !== activeAsset.symbol) {
+      const asset = SUPPORTED_ASSETS.find((a) => a.symbol === bestSymbol);
+      if (asset) {
+        console.log(`[ACCU AUTOPILOT] Switching to ${bestSymbol} - scan found EV=$${bestEv.toFixed(4)}, no edge on ${activeAsset.symbol}.`);
+        setActiveAsset(asset);
+        setScanResults({});
+      }
+    }
+  }, [scanResults, autoPilotEnabled, autoPilotLastCheck, openContract, isBuying, activeAsset]);
 
   // Safety stop: auto-pause after too many consecutive REAL losses, same
   // spirit as the Higher/Lower Martingale streak cap - protects capital if
@@ -1597,6 +1718,14 @@ export function DerivAccumulatorTrader() {
                             : "WAITING"}
                     </span>
                   </div>
+                  {!openContract && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-500">Scanning other markets</span>
+                      <span className="text-slate-800 font-black">
+                        {Object.values(scanResults).filter((s) => s.favorable).length} / {Object.keys(scanResults).length || SUPPORTED_ASSETS.length - 1} favorable
+                      </span>
+                    </div>
+                  )}
                   {autoPilotLastCheck && autoPilotLastCheck.sampleSize > 0 && (
                     <>
                       <div className="flex items-center justify-between">
@@ -1647,9 +1776,10 @@ export function DerivAccumulatorTrader() {
                 Searches hold lengths up to {MAX_HOLD_TICKS_SEARCHED} ticks against Deriv's
                 own real survival history for this symbol/rate, using a statistically
                 conservative (90% confidence) survival estimate so a thin apparent edge that's
-                really just sampling noise gets rejected. Only enters when the resulting
-                expected value clears a safety margin - often this means holding a few ticks
-                for compounding growth, not selling at the very first tick.
+                really just sampling noise gets rejected. Also scans every other supported
+                market in the background and switches the chart to whichever one currently
+                has a real edge - the symbol you have open isn't always the one with an edge
+                right now, so holding steady on it would mean missing a trade elsewhere.
               </p>
             </div>
 
