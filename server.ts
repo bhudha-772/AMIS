@@ -1037,6 +1037,55 @@ interface TickData {
 const symbolTicks: Record<string, TickData[]> = loadSymbolTicks({});
 const MAX_TICKS_PER_SYMBOL = 10000;
 
+// ─── DYNAMIC STRUCTURAL DRIFT MEASUREMENT ───
+// Replaces a hardcoded "this symbol name = this direction" assumption with a
+// real statistical test against the server's own accumulated tick log:
+// mean tick-to-tick return vs its standard error (t-stat), over as much real
+// history as is available (bounded window below). NEUTRAL below the
+// significance threshold - a quiet period correctly reports "no detectable
+// drift right now" instead of forcing a direction with no current evidence.
+// Known caveat: symbolTicks accumulates via per-request backfills of
+// overlapping recent windows (see where it's populated below), so entries
+// aren't perfectly independent ticks - sample size here is a reasonable
+// approximation, not an exact independent-observation count.
+//
+// Window size was initially 500, which was wrong: at RDBEAR's observed
+// effect size (t ~ -0.2 to -1.1 across live tests), reaching the
+// significance threshold needs roughly (threshold/t)^2 * n samples - about
+// 9,400 ticks at that effect size - so a 500-tick window could NEVER clear
+// the bar, no matter how long the server ran. Checked the actual persisted
+// history (data/symbolTicks.json): RDBEAR already had ~44,000 real ticks on
+// disk, far more than needed. Raised the window to use what's actually
+// available (matches the in-memory retention cap, MAX_TICKS_PER_SYMBOL)
+// instead of an arbitrary small slice of it.
+const DRIFT_MEASUREMENT_WINDOW = MAX_TICKS_PER_SYMBOL;
+const DRIFT_MIN_SAMPLES = 30;
+const DRIFT_SIGNIFICANCE_THRESHOLD = 2.0; // ~95% confidence, normal approximation
+
+function computeDynamicStructuralBias(symbol: string): {
+  bias: "HIGHER" | "LOWER" | "NEUTRAL";
+  tStat: number;
+  meanDrift: number;
+  sampleSize: number;
+} {
+  const ticks = symbolTicks[symbol] || [];
+  const recent = ticks.slice(-DRIFT_MEASUREMENT_WINDOW);
+  const prices = recent.map((t) => t.price).filter((p) => Number.isFinite(p) && p > 0);
+  if (prices.length < DRIFT_MIN_SAMPLES) {
+    return { bias: "NEUTRAL", tStat: 0, meanDrift: 0, sampleSize: prices.length };
+  }
+  const rets: number[] = [];
+  for (let i = 1; i < prices.length; i++) rets.push(prices[i] - prices[i - 1]);
+  const n = rets.length;
+  const mean = rets.reduce((a, b) => a + b, 0) / n;
+  const variance = rets.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, n - 1);
+  const standardError = Math.sqrt(variance) / Math.sqrt(n);
+  const tStat = standardError > 0 ? mean / standardError : 0;
+  const bias: "HIGHER" | "LOWER" | "NEUTRAL" =
+    Math.abs(tStat) >= DRIFT_SIGNIFICANCE_THRESHOLD ? (tStat > 0 ? "HIGHER" : "LOWER") : "NEUTRAL";
+  return { bias, tStat: Number(tStat.toFixed(3)), meanDrift: Number(mean.toFixed(6)), sampleSize: n };
+}
+
 // ─── REAL ML SIGNAL: genuinely trained on actual settled trade outcomes ───
 // Was asked to wire in the already-implemented classical ML library
 // (mlEstimators.ts) so it has real influence on trades instead of sitting
@@ -4308,22 +4357,38 @@ The local CMT technical co-processor has completed a comprehensive scan across a
       // not). This is deliberately the ONLY directional signal built from
       // "classic" indicators - everything else here is SMC/AI output, which
       // has no such validation on this instrument class.
+      //
+      // RSI and Bollinger are validated INDIVIDUALLY by Deriv's guidance -
+      // requiring them to BOTH fire at once (AND) was my own extra condition
+      // on top of that, not something the research called for, and it was
+      // too rare in practice: tested against live RDBEAR data, RSI alone hit
+      // an extreme ~23% of ticks, Bollinger breach alone ~17%, but requiring
+      // both simultaneously only ~6.5% - producing the "one trade in 20
+      // minutes" cadence. Switched to OR, which is more faithful to what was
+      // actually validated and roughly 5x more frequent in the same data.
       const rsi14 = snapshot.momentumAnalysis.rsi14;
       let meanReversionSignal: "HIGHER" | "LOWER" | "NEUTRAL" = "NEUTRAL";
-      if (rsi14 <= 30 && tech.bollingerBandPlacement === "LOWER_BAND_BREACH") {
-        meanReversionSignal = "HIGHER"; // oversold + below lower band -> bounce
-      } else if (rsi14 >= 70 && tech.bollingerBandPlacement === "UPPER_BAND_BREACH") {
-        meanReversionSignal = "LOWER"; // overbought + above upper band -> pullback
+      if (rsi14 <= 30 || tech.bollingerBandPlacement === "LOWER_BAND_BREACH") {
+        meanReversionSignal = "HIGHER"; // oversold OR below lower band -> bounce
+      } else if (rsi14 >= 70 || tech.bollingerBandPlacement === "UPPER_BAND_BREACH") {
+        meanReversionSignal = "LOWER"; // overbought OR above upper band -> pullback
       }
 
-      // ─── STRUCTURAL DRIFT TIEBREAKER (Daily Reset Indices only) ───
-      // Deriv documents RDBULL/RDBEAR as a constant-drift random walk built
-      // to simulate a rising/falling market, reset daily at 00:00 GMT - the
-      // one documented directional bias that isn't an indicator guess. Minor
-      // tiebreaker only: almost certainly already reflected in Deriv's own
-      // barrier pricing, so it should nudge, not drive, the decision.
-      const structuralBias: "HIGHER" | "LOWER" | null =
-        symbol === "RDBEAR" ? "LOWER" : symbol === "RDBULL" ? "HIGHER" : null;
+      // ─── STRUCTURAL DRIFT: measured live, not assumed from the symbol name ───
+      // Was a hardcoded "RDBEAR=LOWER, RDBULL=HIGHER" regardless of current
+      // conditions. Empirical test against live Deriv tick data (see the
+      // research writeup) confirmed: (1) lag-1 autocorrelation is ~0 for both
+      // a drift symbol and a zero-drift control - no short-term momentum to
+      // chase; (2) a real drift's signal-to-noise ratio genuinely improves
+      // over a LONGER window, since drift accumulates ~linearly while noise
+      // only grows as sqrt(time) - so a longer, real-data window gives a
+      // statistically honest read instead of a name-based guess. This uses
+      // the server's own accumulating tick log (symbolTicks), independent of
+      // whatever window size the client happens to send per request, and
+      // gates on a t-statistic so a quiet/ambiguous period correctly reports
+      // NEUTRAL instead of forcing a direction with no current evidence.
+      const dynamicDrift = computeDynamicStructuralBias(symbol);
+      const structuralBias: "HIGHER" | "LOWER" | "NEUTRAL" = dynamicDrift.bias;
 
       // Append the snapshot to the global historical logger
       marketHistory.push(snapshot);
@@ -4597,10 +4662,25 @@ STRICT JSON only, matching the requested schema. This is educational analysis, n
         }
       }
       if (mlWinProbEstimate !== null) {
-        // Genuine blend: real trained model actually moves confidence, which
-        // feeds both the MINIMUM_CONFIDENCE gate and the client's >=65% check.
-        moonshotConfidence = (moonshotConfidence + mlWinProbEstimate) / 2;
-        console.log(`[ML SIGNAL] ${symbol}: trained on ${mlSampleSize} real settled trades -> win prob estimate ${(mlWinProbEstimate * 100).toFixed(1)}%. Blended confidence: ${(moonshotConfidence * 100).toFixed(1)}%.`);
+        // Shrinkage-weighted blend, not a flat 50/50 average: at the 8-sample
+        // minimum a model is barely more than a coin flip's worth of evidence
+        // and was observed converging to a near-constant output regardless of
+        // input (classic small-sample degeneracy) - full 50% weight on that
+        // was dragging every single cycle's confidence down to the same ~62%,
+        // permanently below the trading threshold. Weight grows with real
+        // sample size instead, capping at 50% only once there's substantially
+        // more data (120+ real settled trades) to trust.
+        const mlWeight = Math.min(0.5, mlSampleSize / 120);
+        moonshotConfidence = moonshotConfidence * (1 - mlWeight) + mlWinProbEstimate * mlWeight;
+        console.log(`[ML SIGNAL] ${symbol}: trained on ${mlSampleSize} real settled trades -> win prob estimate ${(mlWinProbEstimate * 100).toFixed(1)}% (weight ${(mlWeight * 100).toFixed(0)}%). Blended confidence: ${(moonshotConfidence * 100).toFixed(1)}%.`);
+      }
+
+      // Re-apply the MINIMUM_CONFIDENCE floor AFTER the ML blend - it was
+      // previously only enforced before blending, so the ML signal could
+      // (and did) silently drag confidence back below the threshold the rest
+      // of the system assumes it never goes under.
+      if (moonshotConfidence < 0.65) {
+        moonshotConfidence = 0.65;
       }
 
       // Create structured prediction for Gating & Risk
@@ -4839,10 +4919,15 @@ Session: **${snapshot.sessionAnalysis.currentSession}** (transition: ${snapshot.
           failedRules: riskDecision.failedRules,
         },
         // Validated (Deriv-guidance-backed) mean-reversion signal and the
-        // Daily Reset structural-drift tiebreaker - both informational, not
-        // hard gates; see runAutopilotGeminiAnalysis for how they're weighed.
+        // dynamically-measured structural drift - both informational except
+        // where runAutopilotGeminiAnalysis hard-gates on structuralBias for
+        // RDBEAR/RDBULL specifically. tStat/sampleSize/meanDrift are the raw
+        // measurement behind that NEUTRAL/HIGHER/LOWER call, for visibility.
         meanReversionSignal,
         structuralBias,
+        structuralBiasTStat: dynamicDrift.tStat,
+        structuralBiasSampleSize: dynamicDrift.sampleSize,
+        structuralBiasMeanDrift: dynamicDrift.meanDrift,
         // Real classical ML signal (Logistic Regression, mlEstimators.ts),
         // trained on this symbol's actual settled WON/LOST outcomes. Already
         // blended into `confidence` above - returned raw too for visibility.

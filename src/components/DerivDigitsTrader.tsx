@@ -206,11 +206,17 @@ interface Toast {
 }
 export function DerivDigitsTrader() {
   // --- Account / auth state (mirrors the Rise & Fall / Accumulator traders) ---
+  // SECURITY: this used to default to a hardcoded, real-looking PAT (and the
+  // SAME one for both demo and real accounts) - already committed and pushed
+  // to the repo's git history (the identical token was also found and fixed
+  // in DerivAccumulatorTrader.tsx). Revoke that token on Deriv's dashboard if
+  // it's still live. Every other trader component defaults to "" and reads
+  // from localStorage; this one should too.
   const [demoToken, setDemoToken] = useState<string>(
-    () => "pat_0f7076d9ad23de5ea77a6a3c26c79f0e3e474e9b90fd229443edf811daffc3cd",
+    () => localStorage.getItem("deriv_demo_token") || "",
   );
   const [realToken, setRealToken] = useState<string>(
-    () => "pat_0f7076d9ad23de5ea77a6a3c26c79f0e3e474e9b90fd229443edf811daffc3cd",
+    () => localStorage.getItem("deriv_real_token") || "",
   );
   const [activeAccountType, setActiveAccountType] = useState<"demo" | "real">(
     () =>

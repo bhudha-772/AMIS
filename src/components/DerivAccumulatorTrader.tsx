@@ -3,13 +3,13 @@ import {
   RefreshCw,
   Key,
   LogOut,
-  ShieldCheck,
   Clock,
   Zap,
   Activity,
   Coins,
   Sliders,
   X,
+  BookOpen,
 } from "lucide-react";
 import { DERIV_PUBLIC_WS_URL } from "../config/derivConfig";
 import { closeWebSocketGracefully } from "../utils/closeWebSocketGracefully";
@@ -18,7 +18,6 @@ import {
   requestAccountOtpUrl,
   redactDerivUrl,
 } from "../utils/derivOptionsApi";
-import { SMCPanel } from "./SMCPanel";
 
 interface DerivAsset {
   name: string;
@@ -27,6 +26,11 @@ interface DerivAsset {
 }
 
 // Deriv synthetic indices that support Accumulator (ACCU) contracts.
+// RDBULL/RDBEAR (Daily Reset Indices) were previously listed here but Deriv's
+// own ebook states Accumulators are volatility-indices-only - confirmed live
+// by querying a real proposal for RDBEAR, which Deriv rejects outright with
+// "TradingDurationNotAllowed". Removed rather than letting a user hit that
+// error from a UI option that was never actually valid.
 const SUPPORTED_ASSETS: DerivAsset[] = [
   { symbol: "R_50", name: "Volatility 50 Index", category: "Volatility Indices" },
   { symbol: "R_100", name: "Volatility 100 Index", category: "Volatility Indices" },
@@ -38,8 +42,6 @@ const SUPPORTED_ASSETS: DerivAsset[] = [
   { symbol: "1HZ25V", name: "Volatility 25 (1s) Index", category: "Volatility Indices" },
   { symbol: "1HZ50V", name: "Volatility 50 (1s) Index", category: "Volatility Indices" },
   { symbol: "1HZ75V", name: "Volatility 75 (1s) Index", category: "Volatility Indices" },
-  { symbol: "RDBULL", name: "Bull Market Index", category: "Daily Reset Indices" },
-  { symbol: "RDBEAR", name: "Bear Market Index", category: "Daily Reset Indices" },
 ];
 
 // Deriv authoritative pip-size map per symbol.
@@ -79,6 +81,12 @@ interface AccumulatorProposal {
   barrierPercentage: string;
   highBarrier: string;
   lowBarrier: string;
+  // Deriv's own real, observed survival-tick distribution for the last ~100
+  // actual contracts on this exact symbol+growth-rate combination - returned
+  // directly on the proposal, live. This is the ground truth the autopilot
+  // strategy is built on (see computeAccuStrategyStats below), not an
+  // invented indicator.
+  ticksStayedIn: number[];
 }
 
 // A live accumulator position (from proposal_open_contract updates).
@@ -101,19 +109,129 @@ interface OpenAccuContract {
 
 const GROWTH_RATES = [0.01, 0.02, 0.03, 0.04, 0.05];
 
+// Growth rates the autopilot strategy actually supports, per request.
+const AUTOPILOT_GROWTH_RATES = [0.01, 0.02] as const;
+// Require at least this many real historical samples before trusting the
+// survival-rate estimate at all - Deriv returns up to ~100.
+const AUTOPILOT_MIN_SAMPLES = 20;
+// Auto-pause after this many consecutive real losses, same spirit as the
+// Higher/Lower Martingale streak cap - protects capital on an unexpected
+// regime shift rather than assuming the historical odds still hold forever.
+const AUTOPILOT_MAX_CONSECUTIVE_LOSSES = 5;
+// Don't search hold-lengths past this many ticks - past this point so few
+// historical contracts survive that any apparent edge is just noise.
+const MAX_HOLD_TICKS_SEARCHED = 15;
+// Statistical confidence for the Wilson lower-bound on survival probability
+// (90% one-sided). Deriv's own ~100-sample history is itself a noisy
+// estimate - trusting the raw point estimate, or searching many candidate
+// hold-lengths and picking whichever looks best, manufactures a fake edge by
+// chance. This is a deliberate middle ground: strict enough to reject pure
+// sampling noise, not so strict that a real (if modest) edge can never pass.
+const WILSON_Z = 1.2816;
+// Require the Wilson-adjusted EV to clear this fraction of stake before
+// treating it as a real edge rather than noise sitting near zero.
+const MIN_EV_MARGIN_FRACTION = 0.0015;
+
+function wilsonLowerBound(successes: number, n: number, z: number = WILSON_Z): number {
+  if (n === 0) return 0;
+  const p = successes / n;
+  const denom = 1 + (z * z) / n;
+  const center = p + (z * z) / (2 * n);
+  const margin = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
+  return Math.max(0, (center - margin) / denom);
+}
+
+// Core strategy logic: Deriv's own proposal response includes the real,
+// observed tick-survival distribution for roughly the last 100 actual
+// contracts on this exact symbol+growth-rate (`ticks_stayed_in`). Rather than
+// assuming "bail at the very first tick of profit" is optimal - tested and
+// found to be at best break-even and often slightly negative once sampling
+// uncertainty is accounted for - this searches a small range of hold-lengths
+// (k ticks) and picks whichever has the best statistically-conservative EV,
+// using a Wilson lower-bound survival estimate (not the raw point estimate)
+// so a thin apparent edge that's really just small-sample noise gets
+// correctly rejected rather than traded on.
+function computeAccuStrategyStats(
+  ticksStayedIn: number[],
+  growthRate: number,
+  stake: number,
+) {
+  const n = ticksStayedIn.length;
+  if (n === 0) {
+    return {
+      sampleSize: 0,
+      bestHoldTicks: 0,
+      rawSurvivalAtHold: 0,
+      wilsonSurvivalAtHold: 0,
+      targetProfitDollar: 0,
+      ev: 0,
+      favorable: false,
+    };
+  }
+  const maxK = Math.min(MAX_HOLD_TICKS_SEARCHED, Math.max(...ticksStayedIn, 1));
+  let best: {
+    k: number;
+    rawSurvival: number;
+    wilsonSurvival: number;
+    targetProfit: number;
+    ev: number;
+  } | null = null;
+  for (let k = 1; k <= maxK; k++) {
+    const survived = ticksStayedIn.filter((t) => t >= k).length;
+    const wilsonSurvival = wilsonLowerBound(survived, n);
+    const targetProfit = stake * (Math.pow(1 + growthRate, k) - 1);
+    const ev = wilsonSurvival * targetProfit - (1 - wilsonSurvival) * stake;
+    if (!best || ev > best.ev) {
+      best = { k, rawSurvival: survived / n, wilsonSurvival, targetProfit, ev };
+    }
+  }
+  const ev = best?.ev ?? -Infinity;
+  const favorable = n >= AUTOPILOT_MIN_SAMPLES && ev > stake * MIN_EV_MARGIN_FRACTION;
+  return {
+    sampleSize: n,
+    bestHoldTicks: best?.k ?? 0,
+    rawSurvivalAtHold: best?.rawSurvival ?? 0,
+    wilsonSurvivalAtHold: best?.wilsonSurvival ?? 0,
+    targetProfitDollar: best?.targetProfit ?? 0,
+    ev: best?.ev ?? 0,
+    favorable,
+  };
+}
+
 interface Toast {
   id: number;
   message: string;
 }
 
+// One observe -> decide (-> act -> settle) cycle of the autopilot, kept for
+// the visible reasoning trace.
+interface AutopilotLogEntry {
+  id: number;
+  time: number;
+  sampleSize: number;
+  bestHoldTicks: number;
+  wilsonSurvivalAtHold: number;
+  targetProfitDollar: number;
+  ev: number;
+  decision: "entered" | "held";
+  contractId?: number;
+  outcome?: "win" | "loss";
+  outcomeProfit?: number;
+}
+
 
 export function DerivAccumulatorTrader() {
   // --- Auth / tokens (same flow as Rise & Fall) ---
+  // SECURITY: this used to default to a hardcoded, real-looking PAT (and the
+  // SAME one for both demo and real accounts) - already committed and pushed
+  // to the repo's git history. Revoke that token on Deriv's dashboard if it's
+  // still live. Every other trader component defaults to "" and reads from
+  // localStorage; this one should too.
   const [demoToken, setDemoToken] = useState<string>(
-    () => "pat_0f7076d9ad23de5ea77a6a3c26c79f0e3e474e9b90fd229443edf811daffc3cd",
+    () => localStorage.getItem("deriv_demo_token") || "",
   );
   const [realToken, setRealToken] = useState<string>(
-    () => "pat_0f7076d9ad23de5ea77a6a3c26c79f0e3e474e9b90fd229443edf811daffc3cd",
+    () => localStorage.getItem("deriv_real_token") || "",
   );
   const [activeAccountType, setActiveAccountType] = useState<"demo" | "real">(
     () =>
@@ -151,6 +269,7 @@ export function DerivAccumulatorTrader() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [isAuthenticating, setIsAuthenticating] = useState<boolean>(false);
   const [showTokenSettings, setShowTokenSettings] = useState<boolean>(false);
+  const [isJournalOpen, setIsJournalOpen] = useState<boolean>(false);
 
   // Persist seeded/provided PAT so the trading socket can mint an OTP session.
   useEffect(() => {
@@ -183,13 +302,32 @@ export function DerivAccumulatorTrader() {
   const [growthRate, setGrowthRate] = useState<number>(0.01);
   const [takeProfit, setTakeProfit] = useState<string>("");
 
+  // --- Autopilot: sell-at-first-profit strategy, gated on Deriv's own real
+  // survival-tick data (see computeAccuStrategyStats) ---
+  const [autoPilotEnabled, setAutoPilotEnabled] = useState<boolean>(false);
+  const [autoPilotGrowthRate, setAutoPilotGrowthRate] = useState<0.01 | 0.02>(0.01);
+  const [autoPilotLastCheck, setAutoPilotLastCheck] = useState<ReturnType<typeof computeAccuStrategyStats> | null>(null);
+  const [autoPilotConsecutiveLosses, setAutoPilotConsecutiveLosses] = useState<number>(0);
+  // Visible reasoning trace: one entry per observe-decide cycle, so the
+  // actual analysis (sample size, chosen hold length, survival estimate, EV)
+  // is on screen rather than hidden in the console. Entries that result in a
+  // real buy get their outcome filled in once the contract settles - a real,
+  // transparent record of predicted vs. actual, not a cosmetic "learning" UI.
+  const [autoPilotLog, setAutoPilotLog] = useState<AutopilotLogEntry[]>([]);
+  const autoPilotLogIdRef = useRef(0);
+  const pendingAutoPilotLogIdRef = useRef<number | null>(null);
+  const autoPilotEvaluatedProposalIdRef = useRef<string | null>(null);
+  const autoPilotEnabledRef = useRef<boolean>(false);
+  useEffect(() => {
+    autoPilotEnabledRef.current = autoPilotEnabled;
+  }, [autoPilotEnabled]);
+
   // --- Live stream + trading state ---
   const [tickHistory, setTickHistory] = useState<number[]>([]);
   const [wsStatus, setWsStatus] =
     useState<"connecting" | "connected" | "disconnected">("disconnected");
   const [isWsAuthorized, setIsWsAuthorized] = useState<boolean>(false);
   const [reconnectTrigger, setReconnectTrigger] = useState<number>(0);
-  const [isSMCOpen, setIsSMCOpen] = useState<boolean>(false);
 
   const [proposal, setProposal] = useState<AccumulatorProposal | null>(null);
   const [openContract, setOpenContract] = useState<OpenAccuContract | null>(null);
@@ -469,7 +607,10 @@ export function DerivAccumulatorTrader() {
       if (data.msg_type === "proposal" && data.proposal) {
         const p = data.proposal;
         const details = p.contract_details || {};
-        if ((p.contract_type || "") !== "ACCU") return;
+        // The proposal object itself carries no contract_type field (confirmed
+        // against a live Deriv response) - only echo_req echoes back the
+        // request we sent, so that's what must be checked instead.
+        if ((data.echo_req?.contract_type || "") !== "ACCU") return;
         setProposal({
           id: p.id,
           ask_price: Number(p.ask_price),
@@ -483,6 +624,7 @@ export function DerivAccumulatorTrader() {
             : "",
           highBarrier: details.high_barrier ?? "",
           lowBarrier: details.low_barrier ?? "",
+          ticksStayedIn: Array.isArray(details.ticks_stayed_in) ? details.ticks_stayed_in : [],
         });
       }
 
@@ -518,11 +660,21 @@ export function DerivAccumulatorTrader() {
           proposalPollRef.current = null;
         }
         setProposal(null);
+        if (pendingAutoPilotLogIdRef.current !== null) {
+          const linkedId = pendingAutoPilotLogIdRef.current;
+          pendingAutoPilotLogIdRef.current = null;
+          setAutoPilotLog((prev) =>
+            prev.map((entry) =>
+              entry.id === linkedId ? { ...entry, contractId: Number(buy.contract_id) } : entry,
+            ),
+          );
+        }
         addToast(
           `Accumulator bought @ ${(growthRateRef.current * 100).toFixed(0)}% growth rate!`,
         );
       } else if (data.msg_type === "buy" && data.error) {
         setIsBuying(false);
+        pendingAutoPilotLogIdRef.current = null;
         addToast(`Buy failed: ${data.error.message}`);
       }
 
@@ -678,8 +830,12 @@ export function DerivAccumulatorTrader() {
       clearTimeout(reconnectTimeout);
       closeWebSocketGracefully(ws);
     };
+    // NOTE: proposalNonce is intentionally excluded here. A fresh proposal on
+    // input change is handled by the polling effect below (which already
+    // reacts to proposalNonce) by sending a new request over the EXISTING
+    // open socket - no need to tear down and reconnect the whole connection.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [otpWsUrl, reconnectTrigger, proposalNonce]);
+  }, [otpWsUrl, reconnectTrigger]);
 
 
   // Re-request a fresh proposal whenever a trade input changes.
@@ -696,6 +852,14 @@ export function DerivAccumulatorTrader() {
     const sock = socketRef.current;
     if (!isWsAuthorized || openContract || wsStatus !== "connected" || !sock) return;
 
+    // NOTE: deliberately one-shot (no subscribe:1). Confirmed live against
+    // Deriv: a subscribed proposal's FIRST push carries the full ~100-sample
+    // ticks_stayed_in history, but every subsequent tick-driven push on that
+    // same subscription collapses it to a single-element array - and with
+    // subscribe:1 resent every interval tick without ever being forgotten,
+    // old subscriptions pile up and interleave stale/degenerate updates into
+    // the single `proposal` state. A plain one-shot request reliably returns
+    // the full historical sample every time, with no leaked subscriptions.
     const sendProposal = () => {
       if (sock.readyState !== WebSocket.OPEN) return;
       const payload: Record<string, unknown> = {
@@ -706,7 +870,6 @@ export function DerivAccumulatorTrader() {
         currency: "USD",
         underlying_symbol: activeAssetRef.current.symbol,
         growth_rate: growthRateRef.current,
-        subscribe: 1,
       };
       const tp = parseFloat(takeProfitRef.current);
       if (tp && tp > 0) payload.limit_order = { take_profit: tp };
@@ -714,7 +877,7 @@ export function DerivAccumulatorTrader() {
     };
 
     sendProposal();
-    proposalPollRef.current = setInterval(sendProposal, 2000);
+    proposalPollRef.current = setInterval(sendProposal, 2500);
     return () => {
       if (proposalPollRef.current) {
         clearInterval(proposalPollRef.current);
@@ -723,6 +886,47 @@ export function DerivAccumulatorTrader() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isWsAuthorized, openContract, wsStatus, proposalNonce]);
+
+  // Force growth rate to the autopilot's selected value whenever autopilot is
+  // on, so the proposal poller requests the right contract. Take-profit is
+  // NOT forced to a fixed value here - it's computed dynamically per-cycle
+  // in the evaluate effect below, from the EV-optimal hold length.
+  useEffect(() => {
+    if (!autoPilotEnabled) return;
+    if (growthRate !== autoPilotGrowthRate) setGrowthRate(autoPilotGrowthRate);
+  }, [autoPilotEnabled, autoPilotGrowthRate, growthRate]);
+
+  // Safety stop: auto-pause after too many consecutive REAL losses, same
+  // spirit as the Higher/Lower Martingale streak cap - protects capital if
+  // the historical odds this strategy trades on stop holding.
+  const lastEvaluatedClosedIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (closedContracts.length === 0) return;
+    const latest = closedContracts[0];
+    if (lastEvaluatedClosedIdRef.current === latest.contractId) return;
+    lastEvaluatedClosedIdRef.current = latest.contractId;
+    if (latest.profit < 0) {
+      setAutoPilotConsecutiveLosses((prev) => {
+        const next = prev + 1;
+        if (autoPilotEnabledRef.current && next >= AUTOPILOT_MAX_CONSECUTIVE_LOSSES) {
+          setAutoPilotEnabled(false);
+          addToast(`Autopilot paused: ${next} consecutive losses. Review before re-enabling.`);
+        }
+        return next;
+      });
+    } else {
+      setAutoPilotConsecutiveLosses(0);
+    }
+    // Close the loop: attach the real outcome to whichever log entry
+    // predicted this exact contract, so predicted-vs-actual is visible.
+    setAutoPilotLog((prev) =>
+      prev.map((entry) =>
+        entry.contractId === latest.contractId
+          ? { ...entry, outcome: latest.profit >= 0 ? "win" : "loss", outcomeProfit: latest.profit }
+          : entry,
+      ),
+    );
+  }, [closedContracts, addToast]);
 
   const handleBuy = () => {
     if (!proposal) return;
@@ -738,6 +942,61 @@ export function DerivAccumulatorTrader() {
     // ACCU positions are closed by selling at the current bid price.
     socketRef.current?.send(JSON.stringify({ sell: openContract.contractId, price: 1 }));
   };
+
+  // --- Autopilot: evaluate each fresh proposal (every ~2.5s via the poller
+  // above) against Deriv's own real survival-tick data. Computes the
+  // EV-optimal hold length and its dollar take-profit target; if the
+  // proposal's take-profit doesn't match that target yet (growth rate just
+  // changed, or the target shifted since the last cycle), re-price first and
+  // wait for the next proposal before deciding anything - never buy on a
+  // contract whose baked-in take-profit doesn't match what was analyzed.
+  useEffect(() => {
+    if (!autoPilotEnabled || !proposal || openContract || isBuying) return;
+    if (growthRateRef.current !== autoPilotGrowthRate) return; // proposal hasn't caught up to the selected rate yet
+    if (proposal.id === autoPilotEvaluatedProposalIdRef.current) return; // already acted on this exact quote
+
+    const stats = computeAccuStrategyStats(proposal.ticksStayedIn, autoPilotGrowthRate, stakeRef.current);
+    setAutoPilotLastCheck(stats);
+    if (stats.sampleSize === 0) return;
+
+    const roundedTarget = Math.max(0.01, Math.round(stats.targetProfitDollar * 100) / 100);
+    const currentTp = parseFloat(takeProfitRef.current) || 0;
+    if (Math.abs(currentTp - roundedTarget) > 0.001) {
+      // Re-price with the correct take-profit baked in before deciding.
+      setTakeProfit(roundedTarget.toFixed(2));
+      return;
+    }
+
+    autoPilotEvaluatedProposalIdRef.current = proposal.id;
+    const decision: "entered" | "held" = stats.favorable ? "entered" : "held";
+    const logId = ++autoPilotLogIdRef.current;
+    setAutoPilotLog((prev) => [
+      {
+        id: logId,
+        time: Math.floor(Date.now() / 1000),
+        sampleSize: stats.sampleSize,
+        bestHoldTicks: stats.bestHoldTicks,
+        wilsonSurvivalAtHold: stats.wilsonSurvivalAtHold,
+        targetProfitDollar: stats.targetProfitDollar,
+        ev: stats.ev,
+        decision,
+      },
+      ...prev,
+    ].slice(0, 40));
+
+    if (stats.favorable) {
+      console.log(
+        `[ACCU AUTOPILOT] Entering: hold ${stats.bestHoldTicks} ticks, wilson-survival ${(stats.wilsonSurvivalAtHold * 100).toFixed(1)}%, target +$${stats.targetProfitDollar.toFixed(2)}, EV=$${stats.ev.toFixed(4)} (n=${stats.sampleSize}).`,
+      );
+      pendingAutoPilotLogIdRef.current = logId;
+      handleBuy();
+    } else {
+      console.log(
+        `[ACCU AUTOPILOT] Held: best hold ${stats.bestHoldTicks} ticks, EV=$${stats.ev.toFixed(4)} doesn't clear the margin (n=${stats.sampleSize}).`,
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proposal, autoPilotEnabled, autoPilotGrowthRate, openContract, isBuying]);
 
   // --- Derived display values ---
   const currencySymbol = authInfo ? authInfo.currency : "USD";
@@ -805,6 +1064,15 @@ export function DerivAccumulatorTrader() {
             </span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => setIsJournalOpen(true)}
+            className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-mono font-bold flex items-center space-x-1.5 transition cursor-pointer hover:bg-slate-50"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>JOURNAL</span>
+          </button>
+
           <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 px-3.5 py-1.5 rounded-xl font-mono text-left shadow-2xs">
             <span className="text-[8px] font-bold block uppercase text-emerald-600 tracking-wider">
               {isWsAuthorized ? "Deriv Live Balance" : "Sandbox Practice Balance"}
@@ -814,19 +1082,6 @@ export function DerivAccumulatorTrader() {
               {currencySymbol}
             </span>
           </div>
-
-          <button
-            type="button"
-            onClick={() => setIsSMCOpen(!isSMCOpen)}
-            className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl border font-bold text-xs transition cursor-pointer ${
-              isSMCOpen
-                ? "border-indigo-300 bg-indigo-50 text-indigo-700"
-                : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-            }`}
-          >
-            <ShieldCheck className="w-4 h-4" />
-            <span>SMC</span>
-          </button>
         </div>
       </header>
 
@@ -1172,30 +1427,12 @@ export function DerivAccumulatorTrader() {
             )}
           </div>
 
-          {/* Smart Money Concepts Panel */}
-          {isSMCOpen && (
-            <div className="mb-4">
-              <SMCPanel
-                prices={tickHistory}
-                symbol={activeAsset.symbol}
-                provider="DERIV"
-                currentPrice={lastTick?.quote}
-                onApplySetup={(setup) => {
-                  if (setup.direction === "LONG") {
-                    addToast(
-                      `Institutional Confluence: market leans UP — accumulator may survive longer (${setup.confidence}% confidence)`,
-                      "info",
-                    );
-                  } else if (setup.direction === "SHORT") {
-                    addToast(
-                      `Institutional Confluence: market leans DOWN — watch the lower barrier (${setup.confidence}% confidence)`,
-                      "info",
-                    );
-                  }
-                }}
-              />
-            </div>
-          )}
+          {/* Removed the SMC/"Institutional Confluence" panel that used to live
+              here: it suggested direction affects how long an accumulator
+              survives ("market leans UP -> may survive longer"), but Deriv's
+              own FAQ states payout has zero correlation with direction - only
+              volatility/range-containment matters. Keeping it would have been
+              misleading for this contract type specifically. */}
 
           {/* Live Active Accumulator Card */}
           {openContract && (
@@ -1280,17 +1517,205 @@ export function DerivAccumulatorTrader() {
               </p>
             </div>
 
-            {/* Growth Rate Selector */}
+            {/* AUTOPILOT CARD — sell-at-first-profit strategy, gated on
+                Deriv's own real survival-tick data (ticks_stayed_in) */}
+            <div
+              className={`rounded-2xl border p-4 space-y-3 transition-colors ${
+                autoPilotEnabled
+                  ? "bg-gradient-to-br from-emerald-50 to-white border-emerald-200 shadow-xs"
+                  : "bg-slate-50 border-slate-200"
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center space-x-2">
+                  <Zap className={`w-4 h-4 ${autoPilotEnabled ? "text-emerald-500" : "text-slate-400"}`} />
+                  <div>
+                    <h3 className="text-xs font-black uppercase text-slate-900 tracking-wider">
+                      Autopilot
+                    </h3>
+                    <p className="text-[9px] text-slate-500 font-semibold">
+                      EV-optimal hold length, from real history
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={!!openContract}
+                  onClick={() => setAutoPilotEnabled(!autoPilotEnabled)}
+                  aria-label="Toggle autopilot"
+                  className={`relative w-11 h-6 rounded-full transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0 ${
+                    autoPilotEnabled ? "bg-emerald-500" : "bg-slate-300"
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow-sm transition-transform ${
+                      autoPilotEnabled ? "translate-x-5" : "translate-x-0"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                {AUTOPILOT_GROWTH_RATES.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    disabled={!!openContract}
+                    onClick={() => setAutoPilotGrowthRate(r)}
+                    className={`py-1.5 rounded-lg text-[11px] font-black font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                      autoPilotGrowthRate === r
+                        ? "bg-slate-900 text-white shadow-xs"
+                        : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-50"
+                    }`}
+                  >
+                    {r * 100}% growth
+                  </button>
+                ))}
+              </div>
+
+              {autoPilotEnabled && (
+                <div className="bg-white/70 rounded-xl border border-slate-200 p-2.5 text-[10px] font-mono space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 font-semibold">Status</span>
+                    <span
+                      className={`font-black px-1.5 py-0.5 rounded-full text-[9px] ${
+                        openContract
+                          ? "bg-sky-100 text-sky-700"
+                          : !autoPilotLastCheck
+                            ? "bg-slate-100 text-slate-500"
+                            : autoPilotLastCheck.favorable
+                              ? "bg-emerald-100 text-emerald-700"
+                              : "bg-amber-100 text-amber-700"
+                      }`}
+                    >
+                      {openContract
+                        ? "POSITION OPEN"
+                        : !autoPilotLastCheck
+                          ? "WARMING UP"
+                          : autoPilotLastCheck.favorable
+                            ? "ENTERING"
+                            : "WAITING"}
+                    </span>
+                  </div>
+                  {autoPilotLastCheck && autoPilotLastCheck.sampleSize > 0 && (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-500">
+                          Best hold (of last {autoPilotLastCheck.sampleSize} real trades)
+                        </span>
+                        <span className="text-slate-800 font-black">
+                          {autoPilotLastCheck.bestHoldTicks} ticks
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-500">Survival at that hold (90% conf.)</span>
+                        <span className="text-slate-800 font-black">
+                          {(autoPilotLastCheck.wilsonSurvivalAtHold * 100).toFixed(1)}%
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-500">Take-profit target</span>
+                        <span className="text-slate-800 font-black">
+                          +${autoPilotLastCheck.targetProfitDollar.toFixed(2)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between border-t border-slate-100 pt-1.5">
+                        <span className="text-slate-500">Est. EV per trade</span>
+                        <span
+                          className={`font-black ${
+                            autoPilotLastCheck.ev >= 0 ? "text-emerald-600" : "text-rose-600"
+                          }`}
+                        >
+                          {autoPilotLastCheck.ev >= 0 ? "+" : ""}
+                          ${autoPilotLastCheck.ev.toFixed(4)}
+                        </span>
+                      </div>
+                    </>
+                  )}
+                  {autoPilotConsecutiveLosses > 0 && (
+                    <div className="flex items-center justify-between border-t border-slate-100 pt-1.5">
+                      <span className="text-slate-500">Consecutive losses</span>
+                      <span className="text-rose-600 font-black">
+                        {autoPilotConsecutiveLosses} / {AUTOPILOT_MAX_CONSECUTIVE_LOSSES}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <p className="text-[9px] text-slate-400 leading-relaxed">
+                Searches hold lengths up to {MAX_HOLD_TICKS_SEARCHED} ticks against Deriv's
+                own real survival history for this symbol/rate, using a statistically
+                conservative (90% confidence) survival estimate so a thin apparent edge that's
+                really just sampling noise gets rejected. Only enters when the resulting
+                expected value clears a safety margin - often this means holding a few ticks
+                for compounding growth, not selling at the very first tick.
+              </p>
+            </div>
+
+            {/* AUTOPILOT REASONING LOG — observe -> decide -> (act -> settle)
+                made visible, with real settlement outcomes linked back. */}
+            {autoPilotEnabled && (
+              <div className="rounded-2xl border border-slate-200 bg-slate-950 p-3 space-y-1.5 max-h-64 overflow-y-auto">
+                <h3 className="text-[9px] font-black uppercase text-slate-400 tracking-wider pb-1 sticky top-0 bg-slate-950">
+                  Reasoning Log
+                </h3>
+                {autoPilotLog.length === 0 && (
+                  <p className="text-[10px] text-slate-500 font-mono">Analyzing first quote…</p>
+                )}
+                {autoPilotLog.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="text-[10px] font-mono border-b border-slate-800 pb-1.5 last:border-0"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span
+                        className={`font-black ${
+                          entry.decision === "entered" ? "text-emerald-400" : "text-slate-500"
+                        }`}
+                      >
+                        {entry.decision === "entered" ? "● ENTERED" : "○ held"}
+                      </span>
+                      <span className="text-slate-500">
+                        {new Date(entry.time * 1000).toLocaleTimeString()}
+                      </span>
+                    </div>
+                    <div className="text-slate-400">
+                      n={entry.sampleSize} · hold={entry.bestHoldTicks}t · surv=
+                      {(entry.wilsonSurvivalAtHold * 100).toFixed(0)}% · EV=
+                      <span className={entry.ev >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                        ${entry.ev.toFixed(3)}
+                      </span>
+                    </div>
+                    {entry.outcome && (
+                      <div
+                        className={`font-black ${
+                          entry.outcome === "win" ? "text-emerald-400" : "text-rose-400"
+                        }`}
+                      >
+                        → settled {entry.outcome === "win" ? "WIN" : "LOSS"}:{" "}
+                        {entry.outcomeProfit! >= 0 ? "+" : ""}${entry.outcomeProfit!.toFixed(2)}
+                      </div>
+                    )}
+                    {entry.decision === "entered" && !entry.outcome && (
+                      <div className="text-sky-400">→ waiting for settlement…</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Growth Rate Selector (manual trading - autopilot sets this itself) */}
             <div className="space-y-1.5">
               <span className="text-[10px] text-slate-400 uppercase font-black tracking-wider block">
-                Growth Rate
+                Growth Rate {autoPilotEnabled && <span className="text-emerald-500 normal-case">(set by autopilot)</span>}
               </span>
               <div className="grid grid-cols-3 gap-1.5">
                 {GROWTH_RATES.map((r) => (
                   <button
                     key={r}
                     type="button"
-                    disabled={!!openContract}
+                    disabled={!!openContract || autoPilotEnabled}
                     onClick={() => setGrowthRate(r)}
                     className={`py-2 rounded-xl text-xs font-black font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                       growthRate === r
@@ -1323,17 +1748,17 @@ export function DerivAccumulatorTrader() {
               </div>
             </div>
 
-            {/* Take Profit Input */}
+            {/* Take Profit Input (manual trading - autopilot sets this itself) */}
             <div className="space-y-1.5">
               <span className="text-[10px] text-slate-400 uppercase font-black block tracking-wider">
-                Take Profit (optional, USD)
+                Take Profit (optional, USD) {autoPilotEnabled && <span className="text-emerald-500 normal-case">(set by autopilot)</span>}
               </span>
               <div className="flex items-center bg-slate-50 border border-slate-200 rounded-xl shadow-xs">
                 <span className="px-3 text-slate-400 font-black font-mono">$</span>
                 <input
                   type="number"
                   min="0"
-                  disabled={!!openContract}
+                  disabled={!!openContract || autoPilotEnabled}
                   placeholder="Auto-close at profit"
                   value={takeProfit}
                   onChange={(e) => setTakeProfit(e.target.value)}
@@ -1391,6 +1816,13 @@ export function DerivAccumulatorTrader() {
                       : "Waiting for sell window..."}
                 </span>
               </button>
+            ) : autoPilotEnabled ? (
+              <div className="w-full bg-emerald-50 border border-emerald-200 rounded-xl py-3.5 px-4 flex items-center justify-center space-x-2">
+                <Zap className="w-4 h-4 text-emerald-500 animate-pulse" />
+                <span className="text-[11px] font-black uppercase tracking-wider text-emerald-700">
+                  Autopilot live — buys automatically when favorable
+                </span>
+              </div>
             ) : (
               <button
                 type="button"
@@ -1424,6 +1856,81 @@ export function DerivAccumulatorTrader() {
           </div>
         </div>
       </div>
+
+      {/* ACCUMULATOR JOURNAL OVERLAY — same pattern as Rise/Fall's, built on
+          closedContracts (populated from real proposal_open_contract
+          settlement data, not a locally-recomputed guess). */}
+      {isJournalOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div
+            className="absolute inset-0 bg-slate-900/40 backdrop-blur-xs cursor-pointer"
+            onClick={() => setIsJournalOpen(false)}
+          />
+          <div className="relative w-full max-w-lg bg-white h-full shadow-2xl flex flex-col z-10 font-sans text-left">
+            <div className="p-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div className="flex items-center space-x-2">
+                <BookOpen className="w-5 h-5 text-purple-600" />
+                <h3 className="font-black text-slate-900 text-sm uppercase">
+                  Accumulator Trade History
+                </h3>
+              </div>
+              <button
+                onClick={() => setIsJournalOpen(false)}
+                className="p-1 hover:bg-slate-200 text-slate-500 rounded-lg"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-3 font-mono text-xs">
+              {closedContracts.length === 0 ? (
+                <div className="py-10 text-center text-slate-400">
+                  No accumulator trades settled in this session yet.
+                </div>
+              ) : (
+                closedContracts.map((c) => (
+                  <div
+                    key={c.contractId}
+                    className="p-3 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between"
+                  >
+                    <div>
+                      <div className="font-black flex items-center space-x-2">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] ${
+                            c.profit >= 0 ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"
+                          }`}
+                        >
+                          {c.profit >= 0 ? "WON" : "LOST"}
+                        </span>
+                        <span>
+                          {(c.growthRate * 100).toFixed(0)}% growth on {c.symbol}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-1">
+                        Contract #{c.contractId} | Stake: ${c.stake.toFixed(2)} | Entry: {c.entrySpot} | Exit:{" "}
+                        {c.currentSpot}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <span
+                        className={`font-black block ${c.profit >= 0 ? "text-emerald-600" : "text-rose-500"}`}
+                      >
+                        {c.profit >= 0 ? "+" : ""}${c.profit.toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="p-3 border-t border-slate-100 bg-slate-50">
+              <p className="text-[9px] text-slate-400 leading-relaxed">
+                Pulled live from Deriv's own proposal_open_contract settlement data for this
+                session - the same contract IDs you'll see in Deriv's own statement/journal, so
+                any mismatch there means a specific contract ID to compare field-by-field.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* TOAST MESSAGES */}
       <div className="fixed bottom-4 right-4 z-50 space-y-2 pointer-events-none">

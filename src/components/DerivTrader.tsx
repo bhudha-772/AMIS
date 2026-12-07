@@ -599,12 +599,11 @@ export function DerivTrader() {
   const [stake, setStake] = useState<number>(1); // USD
   const [showAssetDropdown, setShowAssetDropdown] = useState<boolean>(false);
 
-  // Enforce RDBEAR / Bear Market Index barrier constraints
-  useEffect(() => {
-    if (activeAsset.symbol === "RDBEAR" && barrierOffset < 1.0) {
-      setBarrierOffset(1.0);
-    }
-  }, [activeAsset.symbol, barrierOffset]);
+  // Removed a RDBEAR-only forced minimum barrier of 1.0 - no other market got
+  // equivalent protection, and it's redundant now anyway: the live proposal
+  // validation/retry mechanism (see the proposal response handler) already
+  // catches and corrects a bad barrier against Deriv's own real quote,
+  // generically, for every symbol - not just this one.
 
   // Technical Indicators & Interactive Hover tracking states
   const [showSma, setShowSma] = useState<boolean>(true);
@@ -1918,18 +1917,25 @@ export function DerivTrader() {
       if (data && data.signal && data.signal !== "NEUTRAL" && data.confidence >= 65) {
         const direction: "Higher" | "Lower" = data.signal === "HIGHER" ? "Higher" : "Lower";
 
-        // ── DAILY RESET DRIFT RESTRICTION: trade only the documented direction ──
-        // RDBULL/RDBEAR are generated with a constant drift simulating a
-        // rising/falling market (Deriv's own spec), reset daily at 00:00 GMT.
-        // Testing one-directional trading on that documented bias first,
-        // before deciding whether to extend it to other symbols.
-        if (targetAsset.symbol === "RDBEAR" && direction !== "Lower") {
-          console.log(`[DRIFT GATE] Autopilot trade held for ${targetAsset.name}: RDBEAR only takes LOWER trades (documented bearish drift); AI signal was ${direction}.`);
-          return;
-        }
-        if (targetAsset.symbol === "RDBULL" && direction !== "Higher") {
-          console.log(`[DRIFT GATE] Autopilot trade held for ${targetAsset.name}: RDBULL only takes HIGHER trades (documented bullish drift); AI signal was ${direction}.`);
-          return;
+        // ── DAILY RESET DRIFT: downgraded to informational, not a hard gate ──
+        // Was a hard requirement (and before that, a hardcoded "RDBEAR=LOWER
+        // always" assumption). Tested the live t-test against the full
+        // ~10,000-tick accumulated history: not only did it stay non-
+        // significant, the measured drift's SIGN flipped between a 499-tick
+        // window (negative) and the full window (positive). That means the
+        // premise this gate was built on - a reliable, consistent directional
+        // bias worth requiring agreement with - doesn't actually hold up, not
+        // just "needs more data." Forcing a hard requirement on a signal that
+        // isn't stable would make this gate withhold trades indefinitely for
+        // no real reason. Logged for visibility; the mean-reversion gate
+        // further below remains the one hard requirement we haven't found
+        // reason to doubt.
+        if (targetAsset.symbol === "RDBEAR" || targetAsset.symbol === "RDBULL") {
+          if (data.structuralBias && data.structuralBias !== "NEUTRAL") {
+            console.log(`[STRUCTURAL DRIFT] ${targetAsset.name}: measured ${data.structuralBias} (t-stat ${data.structuralBiasTStat}, ${data.structuralBiasSampleSize} real ticks) - ${data.structuralBias === data.signal ? "agrees" : "disagrees"} with AI signal. Informational only, does not block.`);
+          } else {
+            console.log(`[STRUCTURAL DRIFT] ${targetAsset.name}: no statistically significant drift right now (t-stat ${data.structuralBiasTStat ?? "n/a"}, ${data.structuralBiasSampleSize ?? 0} real ticks). Informational only, does not block.`);
+          }
         }
 
         // ── REAL DECISION/RISK GATE (now actually enforced) ──
@@ -1948,15 +1954,28 @@ export function DerivTrader() {
           return;
         }
 
-        // ── INFORMATIONAL SIGNALS (do not block) ──
-        // RSI+Bollinger mean reversion and the structural drift bias are the
-        // only "lean on" signals Deriv's own guidance actually supports here
-        // - logged for visibility, not required to agree with the AI call.
-        if (data.meanReversionSignal && data.meanReversionSignal !== "NEUTRAL") {
-          console.log(`[MEAN REVERSION] RSI+Bollinger signal: ${data.meanReversionSignal} (${data.meanReversionSignal === data.signal ? "agrees" : "disagrees"} with AI signal ${data.signal}).`);
+        // ── VALIDATED SIGNAL GATE (now actually enforced, not just logged) ──
+        // Most of what drives `data.signal` is the AI reading trend/MACD/ADX/
+        // SMC order-blocks/liquidity-sweeps - and Deriv's own published
+        // guidance (experts.deriv.com) is that none of those carry predictive
+        // value on these instruments: no real order flow, no real volume, no
+        // real trend persistence beyond what's coded into the random walk.
+        // RSI/Bollinger mean-reversion is the one thing their own guidance
+        // does validate. Requiring it to actually AGREE (not just "not
+        // contradict") means fewer trades, but only ones anchored to the one
+        // signal with a real basis here, instead of trading on AI narrative
+        // built from indicators that don't apply to this instrument.
+        if (data.meanReversionSignal !== data.signal) {
+          console.log(`[MEAN REVERSION GATE] Autopilot trade held for ${targetAsset.name}: RSI+Bollinger signal is ${data.meanReversionSignal ?? "NEUTRAL"}, AI signal was ${data.signal}. Requires agreement - most of the AI's own reasoning (MACD/ADX/SMC) has no validated basis on this instrument.`);
+          return;
         }
-        if (data.structuralBias) {
-          console.log(`[STRUCTURAL DRIFT] ${targetAsset.name} documented bias: ${data.structuralBias} (${data.structuralBias === data.signal ? "agrees" : "disagrees"} with AI signal ${data.signal}).`);
+        console.log(`[MEAN REVERSION GATE] ✅ RSI+Bollinger confirms ${data.meanReversionSignal} - proceeding.`);
+
+        if (targetAsset.symbol !== "RDBEAR" && targetAsset.symbol !== "RDBULL" && data.structuralBias) {
+          // Not hard-gated for other symbols - informational only (expected
+          // to mostly read NEUTRAL, confirming the zero-drift design Deriv
+          // documents for pure Volatility indices).
+          console.log(`[STRUCTURAL DRIFT] ${targetAsset.name} measured bias: ${data.structuralBias} (t-stat ${data.structuralBiasTStat}, ${data.structuralBiasSampleSize} real ticks).`);
         }
         if (activePocAnalysis) {
           const requiredBias = direction === "Higher" ? "BULLISH" : "BEARISH";
@@ -2155,6 +2174,20 @@ export function DerivTrader() {
     activeOffset = Number(activeOffset.toFixed(config.decimals));
 
     let targetStake = baseStake;
+
+    // Loss-streak cap on Martingale escalation itself (not on autopilot/entry
+    // logic - that circuit breaker was removed per request). At 2.2x with a
+    // $500 ceiling, stake doesn't reset until the 8th consecutive loss,
+    // meaning the 7th loss alone stakes ~$249 off a $1 base - a real
+    // gambler's-ruin shape, not a rare edge case over many trades. Capping
+    // the STREAK LENGTH (not just the dollar cap) keeps escalation from ever
+    // reaching that magnitude in the first place.
+    const MAX_MARTINGALE_LOSS_STREAK = 4;
+    if (martingaleEnabled && consecutiveLossesRef.current >= MAX_MARTINGALE_LOSS_STREAK) {
+      console.warn(`[MARTINGALE] ${consecutiveLossesRef.current} consecutive losses reached the streak cap (${MAX_MARTINGALE_LOSS_STREAK}). Resetting to base stake instead of escalating further.`);
+      setConsecutiveLosses(0);
+      setMartingaleLossAccumulator(0);
+    }
 
     // Apply Martingale Stake Calculation if enabled
     if (martingaleEnabled && consecutiveLossesRef.current > 0) {
