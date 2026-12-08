@@ -131,6 +131,14 @@ const WILSON_Z = 1.2816;
 // Require the Wilson-adjusted EV to clear this fraction of stake before
 // treating it as a real edge rather than noise sitting near zero.
 const MIN_EV_MARGIN_FRACTION = 0.0015;
+// After any buy attempt (success OR failure), wait this long before the
+// evaluate effect will act on a new proposal again. Without this, a failed
+// buy (e.g. the quoted proposal went stale) frees `isBuying` immediately,
+// and the very next one-shot proposal re-triggers another instant buy -
+// "prediction after prediction after prediction" with no real pause to
+// re-analyze, and extra request volume on a connection that may already be
+// under load.
+const BUY_RETRY_COOLDOWN_MS = 6000;
 // NOTE: a fixed-dollar take-profit cap was tried and reverted - confirmed
 // live that it made every one of the 10 supported symbols unfavorable at
 // once, because the real edges that exist right now specifically depend on
@@ -333,6 +341,7 @@ export function DerivAccumulatorTrader() {
   const autoPilotLogIdRef = useRef(0);
   const pendingAutoPilotLogIdRef = useRef<number | null>(null);
   const autoPilotEvaluatedProposalIdRef = useRef<string | null>(null);
+  const lastBuyAttemptAtRef = useRef<number>(0);
   const autoPilotEnabledRef = useRef<boolean>(false);
   useEffect(() => {
     autoPilotEnabledRef.current = autoPilotEnabled;
@@ -720,6 +729,8 @@ export function DerivAccumulatorTrader() {
       } else if (data.msg_type === "buy" && data.error) {
         setIsBuying(false);
         pendingAutoPilotLogIdRef.current = null;
+        lastBuyAttemptAtRef.current = Date.now();
+        console.warn(`[ACCU AUTOPILOT] Buy failed: ${data.error.message} - waiting ${BUY_RETRY_COOLDOWN_MS / 1000}s before re-evaluating.`);
         addToast(`Buy failed: ${data.error.message}`);
       }
 
@@ -960,36 +971,45 @@ export function DerivAccumulatorTrader() {
     if (growthRate !== autoPilotGrowthRate) setGrowthRate(autoPilotGrowthRate);
   }, [autoPilotEnabled, autoPilotGrowthRate, growthRate]);
 
-  // Cross-market scanner: every ~4s, one-shot-request every OTHER supported
-  // symbol (the currently-charted one is already covered by the normal
-  // poller) at the autopilot's growth rate, purely to score them - these
-  // never touch `proposal`/buy, see the echo_req routing in the message
-  // handler above.
+  // Cross-market scanner: rotates through the OTHER supported symbols ONE
+  // at a time, one request every 3s (the currently-charted one is already
+  // covered by the normal poller) at the autopilot's growth rate, purely to
+  // score them - these never touch `proposal`/buy, see the echo_req routing
+  // in the message handler above. Previously this fired a `proposal`
+  // request to all 9 other symbols simultaneously every 4s - confirmed live
+  // that volume was enough to get the OTP-authenticated socket closed by
+  // Deriv's side mid-session (the repeating "Closed - reconnect" cycles),
+  // which is also the same class of throttling the OTP/CORS fixes targeted
+  // elsewhere. Rotating one at a time keeps a full scan of all 9 running
+  // (just spread over ~27s instead of instantaneous) at roughly 1/9th the
+  // request rate.
+  const scanRotationIndexRef = useRef(0);
   useEffect(() => {
     if (!autoPilotEnabled || openContract) return;
     const sock = socketRef.current;
     if (!isWsAuthorized || wsStatus !== "connected" || !sock) return;
 
-    const scanOthers = () => {
+    const scanNext = () => {
       if (sock.readyState !== WebSocket.OPEN) return;
-      for (const asset of SUPPORTED_ASSETS) {
-        if (asset.symbol === activeAssetRef.current.symbol) continue;
-        sock.send(
-          JSON.stringify({
-            proposal: 1,
-            amount: stakeRef.current,
-            basis: "stake",
-            contract_type: "ACCU",
-            currency: "USD",
-            underlying_symbol: asset.symbol,
-            growth_rate: autoPilotGrowthRate,
-          }),
-        );
-      }
+      const others = SUPPORTED_ASSETS.filter((a) => a.symbol !== activeAssetRef.current.symbol);
+      if (others.length === 0) return;
+      const asset = others[scanRotationIndexRef.current % others.length];
+      scanRotationIndexRef.current += 1;
+      sock.send(
+        JSON.stringify({
+          proposal: 1,
+          amount: stakeRef.current,
+          basis: "stake",
+          contract_type: "ACCU",
+          currency: "USD",
+          underlying_symbol: asset.symbol,
+          growth_rate: autoPilotGrowthRate,
+        }),
+      );
     };
 
-    scanOthers();
-    const scanInterval = setInterval(scanOthers, 4000);
+    scanNext();
+    const scanInterval = setInterval(scanNext, 3000);
     return () => clearInterval(scanInterval);
   }, [autoPilotEnabled, autoPilotGrowthRate, openContract, isWsAuthorized, wsStatus]);
 
@@ -1061,6 +1081,7 @@ export function DerivAccumulatorTrader() {
   const handleBuy = () => {
     if (!proposal) return;
     setIsBuying(true);
+    lastBuyAttemptAtRef.current = Date.now();
     socketRef.current?.send(
       JSON.stringify({ buy: proposal.id, price: proposal.ask_price }),
     );
@@ -1082,6 +1103,7 @@ export function DerivAccumulatorTrader() {
   // contract whose baked-in take-profit doesn't match what was analyzed.
   useEffect(() => {
     if (!autoPilotEnabled || !proposal || openContract || isBuying) return;
+    if (Date.now() - lastBuyAttemptAtRef.current < BUY_RETRY_COOLDOWN_MS) return; // cooling off after a buy attempt
     if (growthRateRef.current !== autoPilotGrowthRate) return; // proposal hasn't caught up to the selected rate yet
     if (proposal.id === autoPilotEvaluatedProposalIdRef.current) return; // already acted on this exact quote
 
