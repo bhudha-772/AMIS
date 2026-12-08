@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   RefreshCw,
   Key,
@@ -329,6 +329,7 @@ export function DerivAccumulatorTrader() {
   // "trade automatically by itself" requires scanning all of them, not
   // waiting for the user to manually find the right one.
   const [scanResults, setScanResults] = useState<Record<string, ReturnType<typeof computeAccuStrategyStats>>>({});
+  const lastSwitchAtRef = useRef<number>(0);
   const autoPilotLogIdRef = useRef(0);
   const pendingAutoPilotLogIdRef = useRef<number | null>(null);
   const autoPilotEvaluatedProposalIdRef = useRef<string | null>(null);
@@ -992,17 +993,24 @@ export function DerivAccumulatorTrader() {
     return () => clearInterval(scanInterval);
   }, [autoPilotEnabled, autoPilotGrowthRate, openContract, isWsAuthorized, wsStatus]);
 
-  // When a scanned market shows a clearly favorable edge and the currently
-  // charted one doesn't, switch to it - this is what makes the autopilot
-  // actually autonomous instead of requiring the user to manually hunt for
-  // whichever symbol happens to have an edge right now.
+  // Compare every scanned market against the one currently charted and
+  // switch to whichever has the best real EV right now - this runs even
+  // when the charted symbol IS already favorable, otherwise the first
+  // market that clears the bar would get traded forever and the rest of
+  // the scan would be analysis nobody ever acts on. A market already being
+  // traded needs a meaningfully better challenger (not just a noisier
+  // measurement of about the same edge) before switching, and switches are
+  // rate-limited so two close markets can't flap back and forth.
+  const SWITCH_COOLDOWN_MS = 15000;
   useEffect(() => {
     if (!autoPilotEnabled || openContract || isBuying) return;
-    if (autoPilotLastCheck?.favorable) return; // already found a trade on the charted symbol
+    if (Date.now() - lastSwitchAtRef.current < SWITCH_COOLDOWN_MS) return;
+    const currentEv = autoPilotLastCheck?.favorable ? autoPilotLastCheck.ev : 0;
+    const requiredEv = currentEv > 0 ? currentEv * 1.5 : stakeRef.current * MIN_EV_MARGIN_FRACTION;
     let bestSymbol: string | null = null;
-    let bestEv = stakeRef.current * MIN_EV_MARGIN_FRACTION;
+    let bestEv = currentEv;
     for (const [sym, stats] of Object.entries(scanResults)) {
-      if (stats.favorable && stats.ev > bestEv) {
+      if (stats.favorable && stats.ev > requiredEv && stats.ev > bestEv) {
         bestEv = stats.ev;
         bestSymbol = sym;
       }
@@ -1010,7 +1018,8 @@ export function DerivAccumulatorTrader() {
     if (bestSymbol && bestSymbol !== activeAsset.symbol) {
       const asset = SUPPORTED_ASSETS.find((a) => a.symbol === bestSymbol);
       if (asset) {
-        console.log(`[ACCU AUTOPILOT] Switching to ${bestSymbol} - scan found EV=$${bestEv.toFixed(4)}, no edge on ${activeAsset.symbol}.`);
+        console.log(`[ACCU AUTOPILOT] Switching to ${bestSymbol} - scan found EV=$${bestEv.toFixed(4)} vs current EV=$${currentEv.toFixed(4)} on ${activeAsset.symbol}.`);
+        lastSwitchAtRef.current = Date.now();
         setActiveAsset(asset);
         setScanResults({});
       }
@@ -1130,6 +1139,21 @@ export function DerivAccumulatorTrader() {
     !isNaN(lowBarrierNum) &&
     (currentSpot >= highBarrierNum || currentSpot <= lowBarrierNum);
   const activePipSize = ASSET_PIP_SIZES[activeAsset.symbol] ?? 2;
+
+  // Full multi-market analysis table: the charted symbol's own stats plus
+  // every background-scanned symbol, merged and ranked by EV so the whole
+  // comparison the autopilot is actually making is visible, not just the
+  // one symbol on screen.
+  const marketScanRows = useMemo(() => {
+    const rows: Array<{ symbol: string; name: string; isActive: boolean } & ReturnType<typeof computeAccuStrategyStats>> = [];
+    for (const asset of SUPPORTED_ASSETS) {
+      const isActive = asset.symbol === activeAsset.symbol;
+      const stats = isActive ? autoPilotLastCheck : scanResults[asset.symbol];
+      if (!stats) continue;
+      rows.push({ symbol: asset.symbol, name: asset.name, isActive, ...stats });
+    }
+    return rows.sort((a, b) => b.ev - a.ev);
+  }, [scanResults, autoPilotLastCheck, activeAsset]);
 
 
   return (
@@ -1724,6 +1748,38 @@ export function DerivAccumulatorTrader() {
                       <span className="text-slate-800 font-black">
                         {Object.values(scanResults).filter((s) => s.favorable).length} / {Object.keys(scanResults).length || SUPPORTED_ASSETS.length - 1} favorable
                       </span>
+                    </div>
+                  )}
+                  {marketScanRows.length > 0 && (
+                    <div className="border-t border-slate-100 pt-1.5 space-y-1">
+                      <div className="text-slate-500 text-[9px] uppercase tracking-wide">Full market scan (ranked by EV)</div>
+                      {marketScanRows.map((row) => (
+                        <div
+                          key={row.symbol}
+                          className={`flex items-center justify-between rounded px-1 py-0.5 ${
+                            row.isActive ? "bg-slate-900/5 ring-1 ring-slate-300" : ""
+                          }`}
+                        >
+                          <span className={`font-semibold ${row.isActive ? "text-slate-900" : "text-slate-600"}`}>
+                            {row.isActive ? "▶ " : ""}
+                            {row.symbol}
+                            {row.sampleSize > 0 && (
+                              <span className="text-slate-400"> (n={row.sampleSize}, hold={row.bestHoldTicks}t)</span>
+                            )}
+                          </span>
+                          <span
+                            className={`font-black ${
+                              row.sampleSize === 0
+                                ? "text-slate-400"
+                                : row.favorable
+                                  ? "text-emerald-600"
+                                  : "text-amber-600"
+                            }`}
+                          >
+                            {row.sampleSize === 0 ? "warming up" : `${row.ev >= 0 ? "+" : ""}$${row.ev.toFixed(3)}`}
+                          </span>
+                        </div>
+                      ))}
                     </div>
                   )}
                   {autoPilotLastCheck && autoPilotLastCheck.sampleSize > 0 && (
