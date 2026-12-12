@@ -63,6 +63,17 @@ const ASSET_PIP_SIZES: Record<string, number> = {
   R_100: 2,
 };
 
+// Auto-pause the scan/trade loop after this many consecutive real losses -
+// flat staking alone doesn't protect against an extended losing streak if
+// live conditions stop matching what the last scan measured.
+const AUTOLOOP_MAX_CONSECUTIVE_LOSSES = 5;
+// Don't start a brand-new full 10-market scan (10 history + up to 20
+// proposal requests on a fresh socket) more often than this - digit
+// frequency over a 2,000-5,000 tick sample can't meaningfully change
+// within a few seconds, so scanning that often adds connection churn
+// with zero new information.
+const MIN_RESCAN_INTERVAL_MS = 20000;
+
 type ContractMode =
   | "DIGITMATCH"
   | "DIGITDIFF"
@@ -200,6 +211,22 @@ function predictionText(contractMode: ContractMode): string {
   }
 }
 
+// Maps a scanner contract key to the manual-trading contract mode + barrier
+// digit it corresponds to (over0/under9 = 90% base case, over1/under8 = 80%).
+function scanContractToModeDigit(contract: ScanRow["contract"]): { mode: ContractMode; digit: number } {
+  switch (contract) {
+    case "over0":
+      return { mode: "DIGITOVER", digit: 0 };
+    case "over1":
+      return { mode: "DIGITOVER", digit: 1 };
+    case "under9":
+      return { mode: "DIGITUNDER", digit: 9 };
+    case "under8":
+    default:
+      return { mode: "DIGITUNDER", digit: 8 };
+  }
+}
+
 interface Toast {
   id: string;
   message: string;
@@ -308,7 +335,7 @@ export function DerivDigitsTrader() {
     setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 4000);
   };
 
-  // --- Market scanner (Over 1 / Under 8) ---
+  // --- Market scanner (Over 0/1, Under 8/9) ---
   const [scanRunning, setScanRunning] = useState<boolean>(false);
   const scanRunningRef = useRef<boolean>(false);
   useEffect(() => { scanRunningRef.current = scanRunning; }, [scanRunning]);
@@ -322,6 +349,16 @@ export function DerivDigitsTrader() {
   const autoLoopRef = useRef<boolean>(false);
   const tradeDoneRef = useRef<(() => void) | null>(null);
   useEffect(() => { autoLoopRef.current = autoLoop; }, [autoLoop]);
+  // Flat stake only, never a martingale multiplier - the scanner's whole
+  // premise (see derivMarketScanner.ts) is that every tick is independent
+  // and any real edge is tiny and rare, so doubling up after a loss would
+  // just compound the exact kind of loss this is trying to avoid. The one
+  // thing flat staking alone can't catch is an extended losing streak if
+  // the market's actual behavior stops matching what the last scan found -
+  // auto-pause after too many losses in a row, same safety net the
+  // Accumulator autopilot uses.
+  const [autoLoopConsecutiveLosses, setAutoLoopConsecutiveLosses] = useState<number>(0);
+  const lastScanStartedAtRef = useRef<number>(0);
 
   // Refs so the stable message router always reads the latest input values.
   const stakeRef = useRef<number>(stake);
@@ -820,18 +857,13 @@ export function DerivDigitsTrader() {
           activeAssetRef.current = asset;
           setActiveAsset(asset);
         }
-        if (pick.contract === "over1") {
+        {
+          const { mode, digit } = scanContractToModeDigit(pick.contract);
           setTradeType("over-under");
-          setContractMode("DIGITOVER");
-          setSelectedDigit(1);
-          contractModeRef.current = "DIGITOVER";
-          selectedDigitRef.current = 1;
-        } else {
-          setTradeType("over-under");
-          setContractMode("DIGITUNDER");
-          setSelectedDigit(8);
-          contractModeRef.current = "DIGITUNDER";
-          selectedDigitRef.current = 8;
+          setContractMode(mode);
+          setSelectedDigit(digit);
+          contractModeRef.current = mode;
+          selectedDigitRef.current = digit;
         }
         // Request a fresh proposal on the existing socket immediately (no reconnect wait).
         const wsNow = socketRef.current;
@@ -887,16 +919,37 @@ export function DerivDigitsTrader() {
     if (!pick) return;
     const asset = SUPPORTED_ASSETS.find((a) => a.symbol === pick.symbol);
     if (asset) setActiveAsset(asset);
-    if (pick.contract === "over1") {
-      setTradeType("over-under");
-      setContractMode("DIGITOVER");
-      setSelectedDigit(1);
-    } else {
-      setTradeType("over-under");
-      setContractMode("DIGITUNDER");
-      setSelectedDigit(8);
-    }
+    const { mode, digit } = scanContractToModeDigit(pick.contract);
+    setTradeType("over-under");
+    setContractMode(mode);
+    setSelectedDigit(digit);
   };
+
+  // Consecutive-loss safety stop: flat staking alone can't tell the loop to
+  // back off if the market stops behaving like the last scan measured -
+  // same role as the Accumulator autopilot's loss cap.
+  const autoLoopConsecutiveLossesRef = useRef(0);
+  const lastEvaluatedClosedIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (closedContracts.length === 0) return;
+    const latest = closedContracts[0];
+    if (lastEvaluatedClosedIdRef.current === latest.id) return;
+    lastEvaluatedClosedIdRef.current = latest.id;
+    if (latest.profit < 0) {
+      setAutoLoopConsecutiveLosses((prev) => {
+        const next = prev + 1;
+        autoLoopConsecutiveLossesRef.current = next;
+        if (autoLoopRef.current && next >= AUTOLOOP_MAX_CONSECUTIVE_LOSSES) {
+          setAutoLoop(false);
+          addToast(`Auto-loop paused: ${next} consecutive losses. Review before re-enabling.`);
+        }
+        return next;
+      });
+    } else {
+      autoLoopConsecutiveLossesRef.current = 0;
+      setAutoLoopConsecutiveLosses(0);
+    }
+  }, [closedContracts]);
 
   // Automatic loop: scan -> pick best market -> trade -> wait for close -> repeat.
   useEffect(() => {
@@ -907,6 +960,10 @@ export function DerivDigitsTrader() {
       while (autoLoopRef.current && !cancelled) {
         if (openContractRef.current) { await sleep(1000); continue; }
         if (scanRunningRef.current) { await sleep(500); continue; }
+        if (autoLoopConsecutiveLossesRef.current >= AUTOLOOP_MAX_CONSECUTIVE_LOSSES) { await sleep(1000); continue; }
+        const elapsed = Date.now() - lastScanStartedAtRef.current;
+        if (elapsed < MIN_RESCAN_INTERVAL_MS) { await sleep(MIN_RESCAN_INTERVAL_MS - elapsed); continue; }
+        lastScanStartedAtRef.current = Date.now();
         try { await handleRunScan(); } catch (e) { console.error(e); }
         await sleep(500);
       }
@@ -1238,13 +1295,13 @@ export function DerivDigitsTrader() {
             </div>
           </div>
 
-          {/* Market scanner (Over 1 / Under 8) */}
+          {/* Market scanner (Over 0/1, Under 8/9) */}
           {tradeType === "over-under" && (
             <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
               <div className="flex items-center justify-between">
                 <h4 className="text-xs font-black text-slate-900 uppercase tracking-wider flex items-center space-x-1.5">
                   <BarChart3 className="w-4 h-4 text-[#7c3aed]" />
-                  <span>Market Scanner - Over 1 / Under 8</span>
+                  <span>Market Scanner - Over 0/1, Under 8/9</span>
                 </h4>
                 <div className="flex items-center space-x-2">
                   <button
@@ -1269,12 +1326,17 @@ export function DerivDigitsTrader() {
                 </div>
               </div>
               <p className="text-[10px] text-slate-500 leading-relaxed">
-                Scans all open synthetic markets (last 5,000 ticks each), pulls the live Over 1 / Under 8 payout, and tests each with a multiple-markets correction. When done it auto-picks the best market (supported edge if any, otherwise the highest-payout market) and places a trade. Use "Start Auto (loop)" to re-scan and re-trade automatically. Every tick is independent - scanning does not create an edge.
+                Scans all open synthetic markets (last 5,000 ticks each), pulls the live payout for Over 0, Over 1, Under 8 and Under 9, and tests each with a multiple-markets correction (40 tests across 10 markets, so the bar for "real edge" accounts for how many chances there were to find one by luck). When done it auto-picks the best market (supported edge if any, otherwise the highest-payout market) and places a trade. Flat stake only - never doubles up after a loss. Auto-pauses after {AUTOLOOP_MAX_CONSECUTIVE_LOSSES} losses in a row. Use "Start Auto (loop)" to re-scan and re-trade automatically. Every tick is independent - scanning does not create an edge; in practice this usually reports no supported edge anywhere, which is the honest answer, not a malfunction.
               </p>
               {scanProgress && (
                 <div className="text-[10px] text-slate-600 font-mono">
                   Scanning {scanProgress.current}/{scanProgress.total}
                   {scanProgress.symbol ? ` - ${scanProgress.symbol}` : ""}
+                </div>
+              )}
+              {autoLoopConsecutiveLosses > 0 && (
+                <div className="text-[10px] font-mono font-bold text-rose-600">
+                  Consecutive losses: {autoLoopConsecutiveLosses} / {AUTOLOOP_MAX_CONSECUTIVE_LOSSES}
                 </div>
               )}
               {scanError && (
@@ -1634,15 +1696,13 @@ export function DerivDigitsTrader() {
                 <div>
                   <div className="flex items-center space-x-2 font-black">
                     <span className="px-1.5 py-0.5 rounded text-[9px] bg-purple-100 text-purple-700">
-                      {openContract.contractType}
+                      {CONTRACT_MODE_LABELS[openContract.contractMode]}
                     </span>
                     <span className="text-slate-900">{openContract.symbol}</span>
                   </div>
                   <div className="text-[10px] text-slate-500 mt-1">
                     Stake: <strong className="text-slate-800">${openContract.stake.toFixed(2)}</strong>
-                    {openContract.ticksRemaining != null && (
-                      <span> &middot; {openContract.ticksRemaining} ticks left</span>
-                    )}
+                    <span> &middot; {Math.max(0, openContract.durationTicks - openContract.ticksElapsed)} ticks left</span>
                   </div>
                 </div>
                 <div className="text-right">

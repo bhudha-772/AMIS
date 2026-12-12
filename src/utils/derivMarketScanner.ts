@@ -6,19 +6,26 @@ import { DERIV_PUBLIC_WS_URL } from "../config/derivConfig";
 
 export const BASE_P = 0.80;
 
-export type ScanContractKey = "over1" | "under8";
+export type ScanContractKey = "over0" | "over1" | "under8" | "under9";
 
 export interface ScanContractSpec {
   contractType: string;
   barrier: string;
   label: string;
   win: (digit: number) => boolean;
+  baseP: number;
 }
 
+// over0/under9 win on 9 of 10 digits (90% base case); over1/under8 win on 8
+// of 10 (80%). Each has its own BASE_P for the "if the feed is fair" EV
+// check below - they are NOT interchangeable with the old single BASE_P.
 export const SCAN_CONTRACTS: Record<ScanContractKey, ScanContractSpec> = {
-  over1: { contractType: "DIGITOVER", barrier: "1", label: "Over 1", win: (d) => d >= 2 },
-  under8: { contractType: "DIGITUNDER", barrier: "8", label: "Under 8", win: (d) => d <= 7 },
+  over0: { contractType: "DIGITOVER", barrier: "0", label: "Over 0", win: (d) => d >= 1, baseP: 0.9 },
+  over1: { contractType: "DIGITOVER", barrier: "1", label: "Over 1", win: (d) => d >= 2, baseP: 0.8 },
+  under8: { contractType: "DIGITUNDER", barrier: "8", label: "Under 8", win: (d) => d <= 7, baseP: 0.8 },
+  under9: { contractType: "DIGITUNDER", barrier: "9", label: "Under 9", win: (d) => d <= 8, baseP: 0.9 },
 };
+const SCAN_CONTRACT_KEYS: ScanContractKey[] = ["over0", "over1", "under8", "under9"];
 
 export interface ScanMarketData {
   symbol: string;
@@ -101,7 +108,7 @@ export function analyzeScan(
     const m = markets[sym];
     const d = m.digits;
     const n = d.length;
-    for (const key of ["over1", "under8"] as ScanContractKey[]) {
+    for (const key of SCAN_CONTRACT_KEYS) {
       const spec = SCAN_CONTRACTS[key];
       const wins = d.map((x) => (spec.win(x) ? 1 : 0));
       const k = wins.reduce((a, b) => a + b, 0);
@@ -109,9 +116,9 @@ export function analyzeScan(
       const k1 = wins.slice(0, half).reduce((a, b) => a + b, 0);
       const k2 = wins.slice(half).reduce((a, b) => a + b, 0);
       const { lo, hi } = wilsonInterval(k, n);
-      const p = pGreater(k, n);
-      const p1 = pGreater(k1, half);
-      const p2 = pGreater(k2, n - half);
+      const p = pGreater(k, n, spec.baseP);
+      const p1 = pGreater(k1, half, spec.baseP);
+      const p2 = pGreater(k2, n - half, spec.baseP);
       const r = m.payout[key] ?? null;
       rows.push({
         symbol: sym,
@@ -146,8 +153,9 @@ export function analyzeScan(
       row.supported = false;
       continue;
     }
+    const baseP = SCAN_CONTRACTS[row.contract].baseP;
     row.be = 1 / (1 + r);
-    row.ev_fair = BASE_P * r - (1 - BASE_P);
+    row.ev_fair = baseP * r - (1 - baseP);
     row.ev_emp = row.wr * r - (1 - row.wr);
     row.ev_low = row.lo * r - (1 - row.lo);
     row.supported =
@@ -326,7 +334,7 @@ export async function runLiveMarketScan(opts: LiveScanOptions): Promise<{
       const digits = lastDigits(prices, pip);
       const payout: Partial<Record<ScanContractKey, number>> = {};
 
-      await Promise.all(["over1", "under8"].map(async (key) => {
+      await Promise.all(SCAN_CONTRACT_KEYS.map(async (key) => {
         const spec = SCAN_CONTRACTS[key];
         for (const symKey of ["symbol", "underlying_symbol"]) {
           try {

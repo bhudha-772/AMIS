@@ -31,13 +31,21 @@ export function runDerivMarketScannerTests(): { passed: number; failed: number; 
   };
   const r = rng(3);
   const randInt = (n: number) => Math.floor(r() * n);
-  const markets: Record<string, { digits: number[]; payout: { over1: number; under8: number } }> = {};
+  const markets: Record<string, { digits: number[]; payout: { over0: number; over1: number; under8: number; under9: number } }> = {};
   const names = ["R_10", "R_25", "R_50", "R_75", "R_100", "1HZ10V", "1HZ25V", "1HZ50V", "1HZ75V", "1HZ100V", "JD10", "JD25", "JD50"];
   names.forEach((s, i) => {
-    markets[s] = { digits: Array.from({ length: 5000 }, () => randInt(10)), payout: { over1: 0.17 + 0.01 * (i % 5), under8: 0.18 + 0.01 * (i % 4) } };
+    markets[s] = {
+      digits: Array.from({ length: 5000 }, () => randInt(10)),
+      payout: {
+        over0: 0.08 + 0.01 * (i % 3),
+        over1: 0.17 + 0.01 * (i % 5),
+        under8: 0.18 + 0.01 * (i % 4),
+        under9: 0.08 + 0.01 * (i % 3),
+      },
+    };
   });
   const { rows, tests } = analyzeScan(markets as any, 0.05);
-  assert(tests === 26, `expected 26 tests, got ${tests}`);
+  assert(tests === 52, `expected 52 tests (13 markets x 4 contracts), got ${tests}`);
   const winners = rows.filter((x) => x.supported);
   assert(winners.length === 0, `fair markets should yield 0 supported edges, got ${winners.length}`);
   const v = buildScanVerdict(rows, tests);
@@ -52,7 +60,11 @@ export function runDerivMarketScannerTests(): { passed: number; failed: number; 
   for (let i = 0; i < 50000; i++) {
     planted.push(r2() < 0.83 ? (2 + Math.floor(r2() * 8)) : Math.floor(r2() * 2));
   }
-  markets2["R_75"] = { digits: planted, payout: { over1: 0.21, under8: 0.19 } };
+  // over0/under9 inherit some win-rate lift from this same planted bias too
+  // (any skew toward high digits helps them), but real Deriv payouts scale
+  // down with win probability - keep them clearly uncompetitive here so
+  // this test still isolates "does a planted over1-specific edge get found."
+  markets2["R_75"] = { digits: planted, payout: { over0: 0.03, over1: 0.21, under8: 0.19, under9: 0.03 } };
   const res2 = analyzeScan(markets2, 0.05);
   const v2 = buildScanVerdict(res2.rows, res2.tests);
   assert(v2.kind === "trade", `planted market should yield TRADE, got ${v2.kind}`);
