@@ -112,8 +112,10 @@ const GROWTH_RATES = [0.01, 0.02, 0.03, 0.04, 0.05];
 // Growth rates the autopilot strategy actually supports, per request.
 const AUTOPILOT_GROWTH_RATES = [0.01, 0.02] as const;
 // Require at least this many real historical samples before trusting the
-// survival-rate estimate at all - Deriv returns up to ~100.
-const AUTOPILOT_MIN_SAMPLES = 20;
+// survival-rate estimate at all - Deriv returns up to ~100. Raised from 20:
+// live-confirmed (see below) that n=20-99 windows routinely overstated
+// survival relative to Deriv's full ~100-sample history for the same quote.
+const AUTOPILOT_MIN_SAMPLES = 50;
 // Auto-pause after this many consecutive real losses, same spirit as the
 // Higher/Lower Martingale streak cap - protects capital on an unexpected
 // regime shift rather than assuming the historical odds still hold forever.
@@ -121,16 +123,35 @@ const AUTOPILOT_MAX_CONSECUTIVE_LOSSES = 5;
 // Don't search hold-lengths past this many ticks - past this point so few
 // historical contracts survive that any apparent edge is just noise.
 const MAX_HOLD_TICKS_SEARCHED = 15;
-// Statistical confidence for the Wilson lower-bound on survival probability
-// (90% one-sided). Deriv's own ~100-sample history is itself a noisy
-// estimate - trusting the raw point estimate, or searching many candidate
-// hold-lengths and picking whichever looks best, manufactures a fake edge by
-// chance. This is a deliberate middle ground: strict enough to reject pure
-// sampling noise, not so strict that a real (if modest) edge can never pass.
-const WILSON_Z = 1.2816;
+// Statistical confidence for the Wilson lower-bound on survival probability.
+// Deriv's own ~100-sample history is itself a noisy estimate - trusting the
+// raw point estimate, or searching many candidate hold-lengths and picking
+// whichever looks best, manufactures a fake edge by chance. Raised from 90%
+// (z=1.2816) to 99% (z=2.3263) one-sided: live-confirmed that at 90%
+// confidence with the old $0.015/unit-stake EV margin, EVERY supported
+// symbol's "favorable" call vanished under this stricter bar at the same
+// instant - the apparent edges were sampling noise, not a real one, and the
+// payout asymmetry (full-stake loss vs. a few cents of profit) means even a
+// small overestimate of survival turns a "high win rate" into a net loser.
+const WILSON_Z = 2.3263;
 // Require the Wilson-adjusted EV to clear this fraction of stake before
-// treating it as a real edge rather than noise sitting near zero.
-const MIN_EV_MARGIN_FRACTION = 0.0015;
+// treating it as a real edge rather than noise sitting near zero. Raised
+// from 0.15% - a thin edge that size is wiped out by being wrong about
+// survival by a fraction of a percent, which is exactly what full-stake-loss
+// vs. tiny-profit payouts are least forgiving of.
+const MIN_EV_MARGIN_FRACTION = 0.01;
+// Live-regime safety gate: Deriv's `ticks_stayed_in` sample is Deriv's own
+// history for this symbol+rate, but it's backward-looking - it can't see a
+// volatility spike happening right now. Confirmed live (R_75, both growth
+// rates): the model called it "favorable" off historical data while the
+// market's actual last-20-tick swing had ALREADY exceeded the width of the
+// barrier currently being quoted - i.e. exactly the condition the user
+// reported ("entering trades when the barriers are crossed literally").
+// Require the largest recent tick-to-tick move to stay comfortably (10%+
+// margin) inside the current barrier width before trusting the historical
+// stats at all, regardless of how good the EV looks on paper.
+const VOL_GATE_LOOKBACK_TICKS = 20;
+const VOL_GATE_MAX_RATIO = 0.9;
 // After any buy attempt (success OR failure), wait this long before the
 // evaluate effect will act on a new proposal again. Without this, a failed
 // buy (e.g. the quoted proposal went stale) frees `isBuying` immediately,
@@ -155,6 +176,33 @@ function wilsonLowerBound(successes: number, n: number, z: number = WILSON_Z): n
   const center = p + (z * z) / (2 * n);
   const margin = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
   return Math.max(0, (center - margin) / denom);
+}
+
+// See VOL_GATE_MAX_RATIO above for why this exists: the historical survival
+// stats are blind to a volatility spike happening right now. `spot`/barriers
+// come straight off the live proposal (not a derived display value), so this
+// always reflects the exact quote being evaluated.
+function computeVolatilityGate(
+  recentTicks: number[],
+  highBarrier: number,
+  lowBarrier: number,
+  spot: number,
+): { safe: boolean; volRatio: number } {
+  if (!Number.isFinite(highBarrier) || !Number.isFinite(lowBarrier) || !spot) {
+    return { safe: false, volRatio: Infinity };
+  }
+  const barrierHalfWidthPct = ((highBarrier - lowBarrier) / 2 / spot) * 100;
+  const window = recentTicks.slice(-VOL_GATE_LOOKBACK_TICKS);
+  if (window.length < 2 || barrierHalfWidthPct <= 0) {
+    return { safe: false, volRatio: Infinity };
+  }
+  let maxMovePct = 0;
+  for (let i = 1; i < window.length; i++) {
+    const movePct = Math.abs((window[i] - window[i - 1]) / window[i - 1]) * 100;
+    if (movePct > maxMovePct) maxMovePct = movePct;
+  }
+  const volRatio = maxMovePct / barrierHalfWidthPct;
+  return { safe: volRatio < VOL_GATE_MAX_RATIO, volRatio };
 }
 
 // Core strategy logic: Deriv's own proposal response includes the real,
@@ -230,6 +278,7 @@ interface AutopilotLogEntry {
   targetProfitDollar: number;
   ev: number;
   decision: "entered" | "held";
+  volRatio: number;
   contractId?: number;
   outcome?: "win" | "loss";
   outcomeProfit?: number;
@@ -323,6 +372,7 @@ export function DerivAccumulatorTrader() {
   const [autoPilotEnabled, setAutoPilotEnabled] = useState<boolean>(false);
   const [autoPilotGrowthRate, setAutoPilotGrowthRate] = useState<0.01 | 0.02>(0.01);
   const [autoPilotLastCheck, setAutoPilotLastCheck] = useState<ReturnType<typeof computeAccuStrategyStats> | null>(null);
+  const [autoPilotVolGate, setAutoPilotVolGate] = useState<{ safe: boolean; volRatio: number } | null>(null);
   const [autoPilotConsecutiveLosses, setAutoPilotConsecutiveLosses] = useState<number>(0);
   // Visible reasoning trace: one entry per observe-decide cycle, so the
   // actual analysis (sample size, chosen hold length, survival estimate, EV)
@@ -386,6 +436,10 @@ export function DerivAccumulatorTrader() {
   useEffect(() => {
     takeProfitRef.current = takeProfit;
   }, [takeProfit]);
+  const tickHistoryRef = useRef<number[]>(tickHistory);
+  useEffect(() => {
+    tickHistoryRef.current = tickHistory;
+  }, [tickHistory]);
   const accountTypeRef = useRef<"demo" | "real">(activeAccountType);
   useEffect(() => {
     accountTypeRef.current = activeAccountType;
@@ -1119,8 +1173,16 @@ export function DerivAccumulatorTrader() {
       return;
     }
 
+    const volGate = computeVolatilityGate(
+      tickHistoryRef.current,
+      parseFloat(proposal.highBarrier),
+      parseFloat(proposal.lowBarrier),
+      proposal.spot,
+    );
+    setAutoPilotVolGate(volGate);
+
     autoPilotEvaluatedProposalIdRef.current = proposal.id;
-    const decision: "entered" | "held" = stats.favorable ? "entered" : "held";
+    const decision: "entered" | "held" = stats.favorable && volGate.safe ? "entered" : "held";
     const logId = ++autoPilotLogIdRef.current;
     setAutoPilotLog((prev) => [
       {
@@ -1132,16 +1194,21 @@ export function DerivAccumulatorTrader() {
         targetProfitDollar: stats.targetProfitDollar,
         ev: stats.ev,
         decision,
+        volRatio: volGate.volRatio,
       },
       ...prev,
     ].slice(0, 40));
 
-    if (stats.favorable) {
+    if (stats.favorable && volGate.safe) {
       console.log(
-        `[ACCU AUTOPILOT] Entering: hold ${stats.bestHoldTicks} ticks, wilson-survival ${(stats.wilsonSurvivalAtHold * 100).toFixed(1)}%, target +$${stats.targetProfitDollar.toFixed(2)}, EV=$${stats.ev.toFixed(4)} (n=${stats.sampleSize}).`,
+        `[ACCU AUTOPILOT] Entering: hold ${stats.bestHoldTicks} ticks, wilson-survival ${(stats.wilsonSurvivalAtHold * 100).toFixed(1)}%, target +$${stats.targetProfitDollar.toFixed(2)}, EV=$${stats.ev.toFixed(4)} (n=${stats.sampleSize}), vol-gate ${volGate.volRatio.toFixed(2)}x.`,
       );
       pendingAutoPilotLogIdRef.current = logId;
       handleBuy();
+    } else if (stats.favorable && !volGate.safe) {
+      console.log(
+        `[ACCU AUTOPILOT] Held: EV=$${stats.ev.toFixed(4)} looks favorable but vol-gate failed (${volGate.volRatio.toFixed(2)}x of barrier width) - recent price action already too close to/past the live barrier.`,
+      );
     } else {
       console.log(
         `[ACCU AUTOPILOT] Held: best hold ${stats.bestHoldTicks} ticks, EV=$${stats.ev.toFixed(4)} doesn't clear the margin (n=${stats.sampleSize}).`,
@@ -1750,18 +1817,22 @@ export function DerivAccumulatorTrader() {
                           ? "bg-sky-100 text-sky-700"
                           : !autoPilotLastCheck
                             ? "bg-slate-100 text-slate-500"
-                            : autoPilotLastCheck.favorable
+                            : autoPilotLastCheck.favorable && autoPilotVolGate?.safe
                               ? "bg-emerald-100 text-emerald-700"
-                              : "bg-amber-100 text-amber-700"
+                              : autoPilotLastCheck.favorable && autoPilotVolGate && !autoPilotVolGate.safe
+                                ? "bg-rose-100 text-rose-700"
+                                : "bg-amber-100 text-amber-700"
                       }`}
                     >
                       {openContract
                         ? "POSITION OPEN"
                         : !autoPilotLastCheck
                           ? "WARMING UP"
-                          : autoPilotLastCheck.favorable
+                          : autoPilotLastCheck.favorable && autoPilotVolGate?.safe
                             ? "ENTERING"
-                            : "WAITING"}
+                            : autoPilotLastCheck.favorable && autoPilotVolGate && !autoPilotVolGate.safe
+                              ? "VOL-BLOCKED"
+                              : "WAITING"}
                     </span>
                   </div>
                   {!openContract && (
@@ -1815,7 +1886,7 @@ export function DerivAccumulatorTrader() {
                         </span>
                       </div>
                       <div className="flex items-center justify-between">
-                        <span className="text-slate-500">Survival at that hold (90% conf.)</span>
+                        <span className="text-slate-500">Survival at that hold (99% conf.)</span>
                         <span className="text-slate-800 font-black">
                           {(autoPilotLastCheck.wilsonSurvivalAtHold * 100).toFixed(1)}%
                         </span>
@@ -1826,7 +1897,7 @@ export function DerivAccumulatorTrader() {
                           +${autoPilotLastCheck.targetProfitDollar.toFixed(2)}
                         </span>
                       </div>
-                      <div className="flex items-center justify-between border-t border-slate-100 pt-1.5">
+                      <div className="flex items-center justify-between">
                         <span className="text-slate-500">Est. EV per trade</span>
                         <span
                           className={`font-black ${
@@ -1837,6 +1908,18 @@ export function DerivAccumulatorTrader() {
                           ${autoPilotLastCheck.ev.toFixed(4)}
                         </span>
                       </div>
+                      {autoPilotVolGate && (
+                        <div className="flex items-center justify-between border-t border-slate-100 pt-1.5">
+                          <span className="text-slate-500">Live vol-gate (recent move / barrier)</span>
+                          <span
+                            className={`font-black ${
+                              autoPilotVolGate.safe ? "text-emerald-600" : "text-rose-600"
+                            }`}
+                          >
+                            {autoPilotVolGate.volRatio.toFixed(2)}x {autoPilotVolGate.safe ? "safe" : "DANGER"}
+                          </span>
+                        </div>
+                      )}
                     </>
                   )}
                   {autoPilotConsecutiveLosses > 0 && (
@@ -1853,11 +1936,15 @@ export function DerivAccumulatorTrader() {
               <p className="text-[9px] text-slate-400 leading-relaxed">
                 Searches hold lengths up to {MAX_HOLD_TICKS_SEARCHED} ticks against Deriv's
                 own real survival history for this symbol/rate, using a statistically
-                conservative (90% confidence) survival estimate so a thin apparent edge that's
-                really just sampling noise gets rejected. Also scans every other supported
-                market in the background and switches the chart to whichever one currently
-                has a real edge - the symbol you have open isn't always the one with an edge
-                right now, so holding steady on it would mean missing a trade elsewhere.
+                conservative (99% confidence) survival estimate so a thin apparent edge that's
+                really just sampling noise gets rejected. A second, independent check compares
+                the market's actual last-20-tick price swing against the width of the barrier
+                being quoted right now - historical stats can't see a live volatility spike,
+                so a trade gets held even when the numbers look favorable if price action is
+                already too close to the barrier. Also scans every other supported market in
+                the background and switches the chart to whichever one currently has a real
+                edge - the symbol you have open isn't always the one with an edge right now,
+                so holding steady on it would mean missing a trade elsewhere.
               </p>
             </div>
 
@@ -1893,6 +1980,10 @@ export function DerivAccumulatorTrader() {
                       {(entry.wilsonSurvivalAtHold * 100).toFixed(0)}% · EV=
                       <span className={entry.ev >= 0 ? "text-emerald-400" : "text-rose-400"}>
                         ${entry.ev.toFixed(3)}
+                      </span>
+                      {" "}· vol=
+                      <span className={entry.volRatio < VOL_GATE_MAX_RATIO ? "text-emerald-400" : "text-rose-400"}>
+                        {entry.volRatio.toFixed(2)}x
                       </span>
                     </div>
                     {entry.outcome && (
