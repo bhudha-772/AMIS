@@ -6831,6 +6831,7 @@ Respond in JSON format with:
       return res.status(400).json({ success: false, message: "No admin chat ID configured (set TELEGRAM_ADMIN_CHAT_ID in .env)" });
     }
     const sent = await TelegramSignalListener.sendStandalone(botToken, targetChatId, text);
+    console.log(`[Telegram] notify -> chat ${targetChatId}: ${sent ? "sent" : "FAILED"} - "${text.slice(0, 80).replace(/\n/g, " ")}"`);
     res.json({ success: sent });
   });
 
