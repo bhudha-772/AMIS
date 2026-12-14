@@ -181,6 +181,23 @@ class TelegramSignalListener {
   getBot(): Bot | null {
     return this.bot;
   }
+
+  /**
+   * One-off send that doesn't require start()/polling or TELEGRAM_ENABLED.
+   * Used for outbound alerts (e.g. autopilot trade notifications) that must
+   * work even when the inbound signal listener is disabled.
+   */
+  static async sendStandalone(botToken: string, chatId: number, text: string): Promise<boolean> {
+    if (!botToken || !chatId) return false;
+    try {
+      const bot = new Bot(botToken);
+      await bot.api.sendMessage({ chat_id: chatId, text, parse_mode: "HTML" });
+      return true;
+    } catch (err: any) {
+      console.error(`[Telegram] Failed to send standalone message: ${err.message}`);
+      return false;
+    }
+  }
 }
 
 export { TelegramSignalListener };

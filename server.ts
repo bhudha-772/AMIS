@@ -6818,6 +6818,22 @@ Respond in JSON format with:
     res.json({ ...status, storedSignals: telegramSignalStore.length });
   });
 
+  // POST /api/telegram/notify - Send an outbound alert (e.g. autopilot trade entry/settlement).
+  // Works independently of TELEGRAM_ENABLED / the inbound signal listener - only needs a bot token
+  // and a target chat ID (defaults to TELEGRAM_ADMIN_CHAT_ID).
+  app.post("/api/telegram/notify", async (req, res) => {
+    const botToken = process.env.TELEGRAM_BOT_TOKEN || "";
+    if (!botToken) return res.status(400).json({ success: false, message: "No bot token configured" });
+    const { text, chatId } = req.body || {};
+    if (!text || typeof text !== "string") return res.status(400).json({ success: false, message: "No text" });
+    const targetChatId = parseInt(chatId, 10) || parseInt(process.env.TELEGRAM_ADMIN_CHAT_ID || "", 10);
+    if (!targetChatId || isNaN(targetChatId)) {
+      return res.status(400).json({ success: false, message: "No admin chat ID configured (set TELEGRAM_ADMIN_CHAT_ID in .env)" });
+    }
+    const sent = await TelegramSignalListener.sendStandalone(botToken, targetChatId, text);
+    res.json({ success: sent });
+  });
+
   // Binance REST API CORS Proxy — fixes browser CORS blocks on api.binance.com
   app.get("/api/binance/klines", async (req, res) => {
     try {

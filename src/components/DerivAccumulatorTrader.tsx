@@ -1121,6 +1121,11 @@ export function DerivAccumulatorTrader() {
     } else {
       setAutoPilotConsecutiveLosses(0);
     }
+    notifyTelegram(
+      latest.profit >= 0
+        ? `✅ <b>ACCU settled WIN</b>\n${latest.symbol}: +$${latest.profit.toFixed(2)} (stake $${latest.stake.toFixed(2)})`
+        : `❌ <b>ACCU settled LOSS</b>\n${latest.symbol}: -$${Math.abs(latest.profit).toFixed(2)} (stake $${latest.stake.toFixed(2)})`,
+    );
     // Close the loop: attach the real outcome to whichever log entry
     // predicted this exact contract, so predicted-vs-actual is visible.
     setAutoPilotLog((prev) =>
@@ -1139,6 +1144,16 @@ export function DerivAccumulatorTrader() {
     socketRef.current?.send(
       JSON.stringify({ buy: proposal.id, price: proposal.ask_price }),
     );
+  };
+
+  // Fire-and-forget Telegram alert. Never blocks or affects trading logic -
+  // a failed/slow notify should never delay or break a real trade decision.
+  const notifyTelegram = (text: string) => {
+    fetch("/api/telegram/notify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    }).catch((err) => console.warn("[ACCU AUTOPILOT] Telegram notify failed:", err));
   };
 
   const handleClose = () => {
@@ -1202,6 +1217,14 @@ export function DerivAccumulatorTrader() {
     if (stats.favorable && volGate.safe) {
       console.log(
         `[ACCU AUTOPILOT] Entering: hold ${stats.bestHoldTicks} ticks, wilson-survival ${(stats.wilsonSurvivalAtHold * 100).toFixed(1)}%, target +$${stats.targetProfitDollar.toFixed(2)}, EV=$${stats.ev.toFixed(4)} (n=${stats.sampleSize}), vol-gate ${volGate.volRatio.toFixed(2)}x.`,
+      );
+      notifyTelegram(
+        `🎯 <b>ACCU Autopilot entering</b>\n` +
+          `Symbol: ${activeAsset.symbol}\n` +
+          `Growth rate: ${(autoPilotGrowthRate * 100).toFixed(0)}%\n` +
+          `Hold: ${stats.bestHoldTicks} ticks (Wilson survival ${(stats.wilsonSurvivalAtHold * 100).toFixed(1)}%, n=${stats.sampleSize})\n` +
+          `Target: +$${stats.targetProfitDollar.toFixed(2)} | EV: $${stats.ev.toFixed(4)}\n` +
+          `Vol-gate: ${volGate.volRatio.toFixed(2)}x of barrier width`,
       );
       pendingAutoPilotLogIdRef.current = logId;
       handleBuy();
