@@ -57,17 +57,21 @@ export const UserPositions: React.FC = () => {
   }, [portfolio.tradeHistory]);
 
   return (
-    <div id="user-positions-component" className="bg-[#1e2026] text-xs h-full flex flex-col select-none">
+    <div id="user-positions-component" className="relative bg-black text-xs h-full flex flex-col select-none overflow-hidden">
+      {/* Ambient executive glow accents */}
+      <div className="pointer-events-none absolute -top-24 -right-24 w-64 h-64 rounded-full bg-blue-600/10 blur-[80px]" />
+      <div className="pointer-events-none absolute top-1/2 -left-20 w-48 h-48 rounded-full bg-[#d4af37]/5 blur-[70px]" />
+
       {/* Tab Selectors & Controls */}
-      <div id="positions-header-tabs" className="flex flex-wrap items-center justify-between border-b border-[#24262b] bg-[#1a1c22]">
+      <div id="positions-header-tabs" className="relative flex flex-wrap items-center justify-between border-b border-[#1f2937] bg-black">
         <div className="flex overflow-x-auto scrollbar-none">
           <button
             id="tab-open-orders"
             onClick={() => setActiveTab("orders")}
             className={`px-4 py-3 font-semibold border-b-2 text-[11px] whitespace-nowrap transition ${
               activeTab === "orders"
-                ? "border-[#f0b90b] text-[#f0b90b] bg-[#1e2026]"
-                : "border-transparent text-[#848e9c] hover:text-white"
+                ? "border-[#d4af37] text-[#d4af37] bg-black shadow-[0_8px_16px_-10px_rgba(212,175,55,0.5)]"
+                : "border-transparent text-gray-500 hover:text-blue-300"
             }`}
           >
             Open Orders ({portfolio.openOrders.length})
@@ -77,8 +81,8 @@ export const UserPositions: React.FC = () => {
             onClick={() => setActiveTab("assets")}
             className={`px-4 py-3 font-semibold border-b-2 text-[11px] whitespace-nowrap transition ${
               activeTab === "assets"
-                ? "border-[#f0b90b] text-[#f0b90b] bg-[#1e2026]"
-                : "border-transparent text-[#848e9c] hover:text-white"
+                ? "border-[#d4af37] text-[#d4af37] bg-black shadow-[0_8px_16px_-10px_rgba(212,175,55,0.5)]"
+                : "border-transparent text-gray-500 hover:text-blue-300"
             }`}
           >
             Assets / Balances
@@ -88,8 +92,8 @@ export const UserPositions: React.FC = () => {
             onClick={() => setActiveTab("history")}
             className={`px-4 py-3 font-semibold border-b-2 text-[11px] whitespace-nowrap transition ${
               activeTab === "history"
-                ? "border-[#f0b90b] text-[#f0b90b] bg-[#1e2026]"
-                : "border-transparent text-[#848e9c] hover:text-white"
+                ? "border-[#d4af37] text-[#d4af37] bg-black shadow-[0_8px_16px_-10px_rgba(212,175,55,0.5)]"
+                : "border-transparent text-gray-500 hover:text-blue-300"
             }`}
           >
             Trade History ({portfolio.tradeHistory.length})
@@ -97,12 +101,12 @@ export const UserPositions: React.FC = () => {
         </div>
 
         {/* Global Controls */}
-        <div className="flex items-center space-x-3 px-4 py-2 text-[10px] text-[#848e9c]">
+        <div className="flex items-center space-x-3 px-4 py-2 text-[10px] text-gray-500">
           {activeTab === "assets" && (
             <button
               id="toggle-zero-balances"
               onClick={() => setHideZero((prev) => !prev)}
-              className="flex items-center hover:text-white transition cursor-pointer"
+              className="flex items-center hover:text-blue-300 transition cursor-pointer"
             >
               {hideZero ? <EyeOff className="w-3.5 h-3.5 mr-1" /> : <Eye className="w-3.5 h-3.5 mr-1" />}
               <span>{hideZero ? "Show Zero" : "Hide Zero"}</span>
@@ -116,7 +120,7 @@ export const UserPositions: React.FC = () => {
                 resetPortfolio();
               }
             }}
-            className="text-red-400 hover:text-red-500 hover:underline transition uppercase font-bold text-[9px]"
+            className="text-red-400 hover:text-red-300 hover:underline transition uppercase font-bold text-[9px]"
           >
             Reset Balance
           </button>
@@ -124,20 +128,20 @@ export const UserPositions: React.FC = () => {
       </div>
 
       {/* Tab Panels Contents */}
-      <div id="positions-content-scroller" className="flex-1 overflow-y-auto custom-scrollbar min-h-[140px]">
+      <div id="positions-content-scroller" className="relative flex-1 overflow-y-auto custom-scrollbar min-h-[140px]">
         {/* 1. OPEN ORDERS PANEL */}
         {activeTab === "orders" && (
           <div id="open-orders-tab" className="min-w-full">
             {portfolio.openOrders.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-10 text-[#848e9c]">
-                <AlertCircle className="w-6 h-6 text-[#474f59] mb-2" />
+              <div className="flex flex-col items-center justify-center py-10 text-gray-500">
+                <AlertCircle className="w-6 h-6 text-gray-700 mb-2" />
                 <span>No active open orders. Try placing a Limit order above!</span>
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left font-mono">
                   <thead>
-                    <tr className="text-[10px] text-[#848e9c] border-b border-[#24262b] bg-[#1a1c22]/40 select-none">
+                    <tr className="text-[10px] text-gray-500 border-b border-[#1f2937] bg-black/60 select-none">
                       <th className="px-4 py-2 font-normal">Date</th>
                       <th className="px-4 py-2 font-normal">Symbol</th>
                       <th className="px-4 py-2 font-normal">Type</th>
@@ -158,22 +162,22 @@ export const UserPositions: React.FC = () => {
                         <tr
                           id={`open-order-row-${ord.id}`}
                           key={ord.id}
-                          className="border-b border-[#24262b]/30 hover:bg-[#2b2f36]/20 transition-colors text-[11px]"
+                          className="border-b border-[#1f2937]/60 hover:bg-blue-500/5 transition-colors text-[11px]"
                         >
-                          <td className="px-4 py-2.5 text-[#848e9c] text-[10px]">{formatTime(ord.timestamp)}</td>
-                          <td className="px-4 py-2.5 font-bold text-[#eaecef]">
+                          <td className="px-4 py-2.5 text-gray-500 text-[10px]">{formatTime(ord.timestamp)}</td>
+                          <td className="px-4 py-2.5 font-bold text-white">
                             {symInfo?.base}
-                            <span className="text-[#848e9c] text-[9px]">/USDT</span>
+                            <span className="text-gray-500 text-[9px]">/USDT</span>
                           </td>
-                          <td className="px-4 py-2.5 text-[#eaecef]">{ord.type}</td>
+                          <td className="px-4 py-2.5 text-gray-200">{ord.type}</td>
                           <td className={`px-4 py-2.5 font-bold ${sideColor}`}>{ord.side}</td>
-                          <td className="px-4 py-2.5 text-right font-semibold text-[#eaecef]">
+                          <td className="px-4 py-2.5 text-right font-semibold text-gray-200">
                             {ord.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
                           </td>
-                          <td className="px-4 py-2.5 text-right text-[#eaecef]">
+                          <td className="px-4 py-2.5 text-right text-gray-200">
                             {ord.amount.toLocaleString(undefined, { maximumFractionDigits: 6 })}
                           </td>
-                          <td className="px-4 py-2.5 text-right text-white">
+                          <td className="px-4 py-2.5 text-right text-[#e3c16f] font-semibold">
                             {total.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT
                           </td>
                           <td className="px-4 py-2.5 text-center">
@@ -200,18 +204,19 @@ export const UserPositions: React.FC = () => {
         {activeTab === "assets" && (
           <div id="assets-tab" className="px-4 py-3">
             {/* Total balance aggregate overview */}
-            <div id="portfolio-valuation-overview" className="flex flex-col sm:flex-row sm:items-center sm:justify-between bg-[#16181a] p-4 rounded-lg border border-[#24262b] mb-4 space-y-2 sm:space-y-0">
-              <div>
-                <span className="text-[#848e9c] text-[10px] uppercase tracking-wider font-bold">Estimated Portfolio Valuation</span>
+            <div id="portfolio-valuation-overview" className="relative overflow-hidden flex flex-col sm:flex-row sm:items-center sm:justify-between bg-linear-to-br from-[#0a0c10] to-black p-4 rounded-lg border border-[#d4af37]/25 mb-4 space-y-2 sm:space-y-0">
+              <div className="pointer-events-none absolute -top-10 -right-10 w-32 h-32 rounded-full bg-blue-500/10 blur-[50px]" />
+              <div className="relative">
+                <span className="text-gray-500 text-[10px] uppercase tracking-wider font-bold">Estimated Portfolio Valuation</span>
                 <div className="flex items-baseline space-x-2 mt-1">
-                  <span className="text-xl font-bold font-mono text-white">
+                  <span className="text-2xl font-bold font-mono bg-linear-to-r from-[#f4d794] via-[#d4af37] to-[#f4d794] bg-clip-text text-transparent">
                     {totalPortfolioValue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>
-                  <span className="text-xs text-[#f0b90b] font-bold">USDT</span>
+                  <span className="text-xs text-blue-400 font-bold tracking-wide">USDT</span>
                 </div>
               </div>
-              <div className="text-[10px] text-[#848e9c] leading-relaxed">
-                <p>Starting balance: <b>10,000 USDT</b></p>
+              <div className="relative text-[10px] text-gray-500 leading-relaxed">
+                <p>Starting balance: <b className="text-white">10,000 USDT</b></p>
                 <p className="mt-0.5">Valuation updates automatically with incoming ticker WebSocket packets.</p>
               </div>
             </div>
@@ -220,7 +225,7 @@ export const UserPositions: React.FC = () => {
             <div className="overflow-x-auto">
               <table className="w-full text-left font-mono">
                 <thead>
-                  <tr className="text-[10px] text-[#848e9c] border-b border-[#24262b] select-none">
+                  <tr className="text-[10px] text-gray-500 border-b border-[#1f2937] select-none">
                     <th className="px-3 py-1.5 font-normal">Asset</th>
                     <th className="px-3 py-1.5 font-normal text-right">Available Balance</th>
                     <th className="px-3 py-1.5 font-normal text-right">In Orders (Locked)</th>
@@ -253,36 +258,36 @@ export const UserPositions: React.FC = () => {
                         <tr
                           id={`asset-row-${item.asset}`}
                           key={item.asset}
-                          className="border-b border-[#24262b]/30 hover:bg-[#2b2f36]/20 transition-colors text-[11px]"
+                          className="border-b border-[#1f2937]/60 hover:bg-blue-500/5 transition-colors text-[11px]"
                         >
                           <td className="px-3 py-2 font-bold text-white flex items-center space-x-1.5">
-                            <span className="bg-[#24262b] px-1.5 py-0.5 rounded text-[10px]">
+                            <span className="bg-black border border-[#d4af37]/30 text-[#d4af37] px-1.5 py-0.5 rounded text-[10px]">
                               {item.asset}
                             </span>
                           </td>
-                          <td className="px-3 py-2 text-right text-[#eaecef]">
+                          <td className="px-3 py-2 text-right text-gray-200">
                             {item.free.toLocaleString(undefined, {
                               minimumFractionDigits: item.asset === "USDT" ? 2 : 4,
                               maximumFractionDigits: item.asset === "USDT" ? 2 : 8,
                             })}
                           </td>
-                          <td className="px-3 py-2 text-right text-[#848e9c]">
+                          <td className="px-3 py-2 text-right text-blue-400/80">
                             {item.locked > 0 ? (
                               item.locked.toLocaleString(undefined, {
                                 minimumFractionDigits: item.asset === "USDT" ? 2 : 4,
                                 maximumFractionDigits: item.asset === "USDT" ? 2 : 8,
                               })
                             ) : (
-                              <span className="text-gray-600">-</span>
+                              <span className="text-gray-700">-</span>
                             )}
                           </td>
-                          <td className="px-3 py-2 text-right font-medium text-[#eaecef]">
+                          <td className="px-3 py-2 text-right font-medium text-gray-200">
                             {item.total.toLocaleString(undefined, {
                               minimumFractionDigits: item.asset === "USDT" ? 2 : 4,
                               maximumFractionDigits: item.asset === "USDT" ? 2 : 8,
                             })}
                           </td>
-                          <td className="px-3 py-2 text-right font-bold text-[#f0b90b]">
+                          <td className="px-3 py-2 text-right font-bold text-[#d4af37]">
                             {item.valuation.toLocaleString(undefined, {
                               minimumFractionDigits: 2,
                               maximumFractionDigits: 2,
@@ -301,15 +306,15 @@ export const UserPositions: React.FC = () => {
         {activeTab === "history" && (
           <div id="trade-history-tab" className="min-w-full">
             {portfolio.tradeHistory.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-10 text-[#848e9c]">
-                <AlertCircle className="w-6 h-6 text-[#474f59] mb-2" />
+              <div className="flex flex-col items-center justify-center py-10 text-gray-500">
+                <AlertCircle className="w-6 h-6 text-gray-700 mb-2" />
                 <span>No trades executed yet. Complete a trade above to see logs!</span>
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left font-mono">
                   <thead>
-                    <tr className="text-[10px] text-[#848e9c] border-b border-[#24262b] bg-[#1a1c22]/40 select-none">
+                    <tr className="text-[10px] text-gray-500 border-b border-[#1f2937] bg-black/60 select-none">
                       <th className="px-4 py-2 font-normal">Execution Time</th>
                       <th className="px-4 py-2 font-normal">Symbol</th>
                       <th className="px-4 py-2 font-normal">Type</th>
@@ -329,27 +334,27 @@ export const UserPositions: React.FC = () => {
                         <tr
                           id={`trade-history-row-${tr.id}`}
                           key={tr.id}
-                          className="border-b border-[#24262b]/30 hover:bg-[#2b2f36]/20 transition-colors text-[11px]"
+                          className="border-b border-[#1f2937]/60 hover:bg-blue-500/5 transition-colors text-[11px]"
                         >
-                          <td className="px-4 py-2.5 text-[#848e9c] text-[10px]">{formatTime(tr.timestamp)}</td>
-                          <td className="px-4 py-2.5 font-bold text-[#eaecef]">
+                          <td className="px-4 py-2.5 text-gray-500 text-[10px]">{formatTime(tr.timestamp)}</td>
+                          <td className="px-4 py-2.5 font-bold text-white">
                             {symInfo?.base}
-                            <span className="text-[#848e9c] text-[9px]">/USDT</span>
+                            <span className="text-gray-500 text-[9px]">/USDT</span>
                           </td>
-                          <td className="px-4 py-2.5 text-[#848e9c] uppercase font-bold text-[10px]">{tr.type}</td>
+                          <td className="px-4 py-2.5 text-gray-500 uppercase font-bold text-[10px]">{tr.type}</td>
                           <td className={`px-4 py-2.5 font-bold ${sideColor}`}>
                             <span className="flex items-center space-x-1">
                               {tr.side === "BUY" ? <TrendingUp className="w-3.5 h-3.5 mr-1" /> : <TrendingDown className="w-3.5 h-3.5 mr-1" />}
                               {tr.side}
                             </span>
                           </td>
-                          <td className="px-4 py-2.5 text-right font-semibold text-[#eaecef]">
+                          <td className="px-4 py-2.5 text-right font-semibold text-gray-200">
                             {tr.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
                           </td>
-                          <td className="px-4 py-2.5 text-right text-[#eaecef]">
+                          <td className="px-4 py-2.5 text-right text-gray-200">
                             {tr.amount.toLocaleString(undefined, { maximumFractionDigits: 6 })}
                           </td>
-                          <td className="px-4 py-2.5 text-right font-bold text-white">
+                          <td className="px-4 py-2.5 text-right font-bold text-[#e3c16f]">
                             {total.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT
                           </td>
                         </tr>
