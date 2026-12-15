@@ -406,6 +406,12 @@ export function DerivAccumulatorTrader() {
   const lastSwitchAtRef = useRef<number>(0);
   const autoPilotLogIdRef = useRef(0);
   const pendingAutoPilotLogIdRef = useRef<number | null>(null);
+  // Mirrors autoPilotLog so the WS onmessage closure (set up once) can read
+  // the current log without a stale snapshot - same reason stakeRef/growthRateRef exist.
+  const autoPilotLogRef = useRef<AutopilotLogEntry[]>([]);
+  useEffect(() => {
+    autoPilotLogRef.current = autoPilotLog;
+  }, [autoPilotLog]);
   const autoPilotEvaluatedProposalIdRef = useRef<string | null>(null);
   const lastBuyAttemptAtRef = useRef<number>(0);
   const autoPilotEnabledRef = useRef<boolean>(false);
@@ -443,13 +449,44 @@ export function DerivAccumulatorTrader() {
   // When bankroll-% staking is on, the effective stake tracks the live
   // balance instead of a flat dollar amount - recomputed any time balance,
   // the flat stake, or the mode/percentage changes.
-  const effectiveStake = useBankrollStaking
+  const bankrollStake = useBankrollStaking
     ? Math.max(1, Math.round(balance * (bankrollPct / 100) * 100) / 100)
     : stake;
+
+  // Calibrated-sizing: scale that stake by measured hit rate vs. the
+  // strategy's own assumed win rate (Wilson survival estimate) from the
+  // prediction ledger (see src/utils/calibratedSizing.ts and
+  // src/accumulatorPredictionLedger.ts). Bounded 0.25x-1.5x, and only applied
+  // once enough resolved trades exist - stays at 1x (no change) before then.
+  const [accuCalibration, setAccuCalibration] = useState<{ multiplier: number; applied: boolean; reason: string } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch(`/api/accumulators/predictions?baseStake=${encodeURIComponent(String(bankrollStake))}&limit=1`);
+        const data = await res.json();
+        if (!cancelled && data?.success && data.sizing) {
+          setAccuCalibration({ multiplier: data.sizing.multiplier, applied: data.sizing.applied, reason: data.sizing.reason });
+        }
+      } catch {
+        // Non-fatal - calibration just stays at its last known value / 1x.
+      }
+    };
+    poll();
+    const id = setInterval(poll, 60000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [bankrollStake]);
+
+  const effectiveStake = accuCalibration?.applied
+    ? Math.max(1, Math.round(bankrollStake * accuCalibration.multiplier * 100) / 100)
+    : bankrollStake;
   const stakeRef = useRef<number>(effectiveStake);
   useEffect(() => {
+    if (accuCalibration?.applied && effectiveStake !== bankrollStake) {
+      console.log(`[CALIBRATED SIZING] ${accuCalibration.reason} -> stake $${bankrollStake} adjusted to $${effectiveStake}.`);
+    }
     stakeRef.current = effectiveStake;
-  }, [effectiveStake]);
+  }, [effectiveStake, accuCalibration, bankrollStake]);
   const growthRateRef = useRef<number>(growthRate);
   useEffect(() => {
     growthRateRef.current = growthRate;
@@ -798,6 +835,28 @@ export function DerivAccumulatorTrader() {
               entry.id === linkedId ? { ...entry, contractId: Number(buy.contract_id) } : entry,
             ),
           );
+          // Record the prediction for later scoring (see
+          // src/accumulatorPredictionLedger.ts) - the linked log entry is the
+          // exact EV-optimal hold/Wilson-survival estimate that led to this
+          // buy. Fire-and-forget: purely observational, never affects trading.
+          const linkedEntry = autoPilotLogRef.current.find((e) => e.id === linkedId);
+          if (linkedEntry) {
+            fetch("/api/accumulators/predictions", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                contractId: String(buy.contract_id),
+                symbol: buy.underlying_symbol || activeAssetRef.current.symbol,
+                growthRate: growthRateRef.current,
+                stake: stakeRef.current,
+                predictedHoldTicks: linkedEntry.bestHoldTicks,
+                wilsonSurvivalAtHold: linkedEntry.wilsonSurvivalAtHold,
+                targetProfitDollar: linkedEntry.targetProfitDollar,
+                ev: linkedEntry.ev,
+                sampleSize: linkedEntry.sampleSize,
+              }),
+            }).catch((err) => console.warn("[ACCU LEDGER] Record failed:", err));
+          }
         }
         addToast(
           `Accumulator bought @ ${(growthRateRef.current * 100).toFixed(0)}% growth rate!`,
@@ -1157,6 +1216,17 @@ export function DerivAccumulatorTrader() {
           : entry,
       ),
     );
+    // Resolve the prediction ledger entry (if this contract had one - see
+    // src/accumulatorPredictionLedger.ts) against Deriv's real contract close.
+    // Fire-and-forget: purely observational, never affects trading.
+    fetch(`/api/accumulators/predictions/${encodeURIComponent(String(latest.contractId))}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actualTicksSurvived: latest.current_tick,
+        actualProfit: latest.profit,
+      }),
+    }).catch((err) => console.warn("[ACCU LEDGER] Resolve failed:", err));
   }, [closedContracts, addToast]);
 
   // Capture the session's starting balance the first time autopilot is
@@ -2144,7 +2214,10 @@ export function DerivAccumulatorTrader() {
                     <span className="px-3 text-[10px] text-slate-400 font-black font-mono">% of balance</span>
                   </div>
                   <p className="text-[9px] text-slate-400 font-mono">
-                    = ${effectiveStake.toFixed(2)} of ${balance.toFixed(2)} balance (researched convention: 1-2%)
+                    = ${bankrollStake.toFixed(2)} of ${balance.toFixed(2)} balance (researched convention: 1-2%)
+                    {accuCalibration?.applied && effectiveStake !== bankrollStake
+                      ? ` -> calibrated to $${effectiveStake.toFixed(2)} (${accuCalibration.multiplier}x)`
+                      : ""}
                   </p>
                 </div>
               ) : (

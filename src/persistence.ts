@@ -99,3 +99,25 @@ export function loadMT5Predictions<T>(fallback: T): T {
 export function saveMT5Predictions(predictions: any) {
   saveJSONAtomic("mt5Predictions.json", predictions);
 }
+
+// Deriv Higher/Lower prediction ledger — every Moonshot AI verdict that clears
+// the decision/risk gate is stored, then resolved against Deriv's own
+// authoritative WON/LOST settlement (see src/higherLowerPredictionLedger.ts).
+export function loadHigherLowerPredictions<T>(fallback: T): T {
+  return loadJSONWithFallback("higherLowerPredictions.json", fallback);
+}
+
+export function saveHigherLowerPredictions(predictions: any) {
+  saveJSONAtomic("higherLowerPredictions.json", predictions);
+}
+
+// Deriv Accumulators prediction ledger — every autopilot entry's EV-optimal
+// hold length / Wilson survival estimate is stored, then resolved against the
+// contract's real close (knockout or manual sell) (see src/accumulatorPredictionLedger.ts).
+export function loadAccumulatorPredictions<T>(fallback: T): T {
+  return loadJSONWithFallback("accumulatorPredictions.json", fallback);
+}
+
+export function saveAccumulatorPredictions(predictions: any) {
+  saveJSONAtomic("accumulatorPredictions.json", predictions);
+}

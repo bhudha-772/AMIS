@@ -603,6 +603,43 @@ export function DerivTrader() {
   const [stake, setStake] = useState<number>(1); // USD
   const [showAssetDropdown, setShowAssetDropdown] = useState<boolean>(false);
 
+  // Prediction-scoring ledger (see src/higherLowerPredictionLedger.ts): every
+  // autopilot trade is recorded here keyed by its TEMPORARY client-side
+  // contract id, then promoted to the real Deriv contract_id once the buy
+  // confirms, and resolved the moment Deriv reports a real WON/LOST. This is
+  // purely observational bookkeeping - it never affects whether a trade fires.
+  interface PendingHLPredictionMeta {
+    confidencePct: number;
+    setupQuality: "PERFECT" | "HIGH_PROBABILITY" | "VALID" | "POOR";
+    decisionScore: number | null;
+    targetWinProbability: number | null;
+  }
+  const pendingHLPredictionMetaRef = useRef<Record<string, PendingHLPredictionMeta>>({});
+
+  // Calibrated-sizing multiplier fetched from the ledger's measured hit rate
+  // vs. the decision gate's own assumed win rate (src/utils/calibratedSizing.ts).
+  // Bounded 0.25x-1.5x and only applied once enough resolved trades exist;
+  // null/1x before then, so it never shrinks or inflates size on no data.
+  const [hlCalibration, setHlCalibration] = useState<{ multiplier: number; applied: boolean; reason: string } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch(`/api/higher-lower/predictions?baseStake=${encodeURIComponent(String(stake))}&limit=1`);
+        const data = await res.json();
+        if (!cancelled && data?.success && data.sizing) {
+          setHlCalibration({ multiplier: data.sizing.multiplier, applied: data.sizing.applied, reason: data.sizing.reason });
+        }
+      } catch {
+        // Non-fatal - calibration just stays at its last known value / 1x.
+      }
+    };
+    poll();
+    const id = setInterval(poll, 60000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [stake]);
+
   // Removed a RDBEAR-only forced minimum barrier of 1.0 - no other market got
   // equivalent protection, and it's redundant now anyway: the live proposal
   // validation/retry mechanism (see the proposal response handler) already
@@ -1161,6 +1198,19 @@ export function DerivTrader() {
 
               console.log("[DERIV REALTIME CONTRACT SETTLED]", finishedContract.id, finishedContract.status);
 
+              // Resolve the prediction ledger entry (if this contract had one -
+              // manual trades don't) against Deriv's own authoritative outcome.
+              // Fire-and-forget: purely observational, never affects trading.
+              fetch(`/api/higher-lower/predictions/${encodeURIComponent(cid)}/resolve`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  status: finishedContract.status === "WON" ? "WIN" : "LOSS",
+                  exitPrice: finishedContract.exitPrice,
+                  profit: typeof poc.profit === "number" ? poc.profit : (finishedContract.payout - finishedContract.stake) * (finishedContract.status === "WON" ? 1 : -1),
+                }),
+              }).catch((err) => console.warn("[HL LEDGER] Resolve failed:", err));
+
               // 1. Process Martingale recovery
               handleContractSettlementMartingale(finishedContract);
 
@@ -1399,15 +1449,48 @@ export function DerivTrader() {
               addToast(`Deriv Buy Failed: ${data.error.message || "Unknown error"}`, "error");
               // Remove the pending contract
               updateActiveContracts(activeContractsRef.current.filter(c => c.id !== conId));
+              delete pendingHLPredictionMetaRef.current[conId];
             } else if (data.buy) {
               console.log("Purchase Confirmed on Deriv:", data.buy.contract_id);
+              const realContractId = String(data.buy.contract_id);
+
+              // Record the prediction for later scoring (see
+              // src/higherLowerPredictionLedger.ts) - only trades the autopilot
+              // placed carry prediction metadata; manual clicks have nothing to
+              // score against and are skipped. Fire-and-forget: never blocks
+              // or affects the trade itself.
+              const meta = pendingHLPredictionMetaRef.current[conId];
+              const sourceContract = activeContractsRef.current.find(c => c.id === conId);
+              if (meta && sourceContract) {
+                delete pendingHLPredictionMetaRef.current[conId];
+                fetch("/api/higher-lower/predictions", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    contractId: realContractId,
+                    symbol: sourceContract.symbol,
+                    direction: sourceContract.type === "Higher" ? "HIGHER" : "LOWER",
+                    entryPrice: sourceContract.entryPrice,
+                    barrierOffset: sourceContract.barrierOffset,
+                    stake: sourceContract.stake,
+                    payout: sourceContract.payout,
+                    confidencePct: meta.confidencePct,
+                    setupQuality: meta.setupQuality,
+                    decisionScore: meta.decisionScore,
+                    targetWinProbability: meta.targetWinProbability,
+                    durationValue: sourceContract.durationType === "ticks" ? sourceContract.durationTicks : sourceContract.durationMinutes,
+                    durationUnit: sourceContract.durationType === "ticks" ? "t" : "m",
+                  }),
+                }).catch((err) => console.warn("[HL LEDGER] Record failed:", err));
+              }
+
               // Update the contract with real contract_id and transition status to OPEN to start counting ticks!
               updateActiveContracts(
                 activeContractsRef.current.map((c) => {
                   if (c.id === conId) {
                     return {
                       ...c,
-                      id: String(data.buy.contract_id), // update to real contract ID from Deriv!
+                      id: realContractId, // update to real contract ID from Deriv!
                       status: "OPEN", // officially start tracking ticks!
                       entryPrice: data.buy.start_time ? data.buy.start_time : c.entryPrice,
                     };
@@ -2011,7 +2094,22 @@ export function DerivTrader() {
         }
 
         console.log(`[AUTOPILOT SUCCESS] Gemini Signal: ${data.signal}, Confidence: ${data.confidence}%. Decision gate: ${gate.decision}/${gate.riskAction}. Placing Higher/Lower trade.`);
-        purchaseContract(direction, targetAsset, stake, 5, data.barrierOffset);
+
+        // Calibrated-sizing: scale the base stake by measured hit rate vs. the
+        // gate's own assumed win rate (null/1x until enough resolved trades exist).
+        const calibratedStake = hlCalibration?.applied
+          ? Math.max(1, Math.round(stake * hlCalibration.multiplier * 100) / 100)
+          : stake;
+        if (hlCalibration?.applied && calibratedStake !== stake) {
+          console.log(`[CALIBRATED SIZING] ${hlCalibration.reason} -> stake $${stake} adjusted to $${calibratedStake}.`);
+        }
+
+        purchaseContract(direction, targetAsset, calibratedStake, 5, data.barrierOffset, {
+          confidencePct: data.confidence,
+          setupQuality: data.setupQuality,
+          decisionScore: gate.decisionScore ?? null,
+          targetWinProbability: typeof data.targetWinProbability === "number" ? data.targetWinProbability : null,
+        });
       } else {
         console.log(`[AUTOPILOT CONSOLIDATION] Gemini returned Neutral or Low Confidence (${data ? data.confidence : 0}%). Retrying in next cycle...`);
       }
@@ -2132,11 +2230,12 @@ export function DerivTrader() {
 
   // Generalized Place Higher/Lower Contract (with multi-asset override support for AI scanner)
   const purchaseContract = (
-    type: "Higher" | "Lower", 
-    assetOverride?: DerivAsset, 
-    stakeOverride?: number, 
+    type: "Higher" | "Lower",
+    assetOverride?: DerivAsset,
+    stakeOverride?: number,
     durationOverride?: number,
-    customOffsetOverride?: number
+    customOffsetOverride?: number,
+    predictionMeta?: PendingHLPredictionMeta
   ) => {
     // 1. Strict single active trade constraint:
     // We shouldn't trade until we settle the last trade being traded (both manual and autopilot).
@@ -2266,6 +2365,10 @@ export function DerivTrader() {
     const numericId = Math.floor(100000 + Math.random() * 900000);
     const conId = String(numericId);
 
+    if (predictionMeta) {
+      pendingHLPredictionMetaRef.current[conId] = predictionMeta;
+    }
+
     const newContract: DerivContract = {
       id: conId, // pure numeric id as a string
       symbol: targetAsset.symbol,
@@ -2329,6 +2432,7 @@ export function DerivTrader() {
           if (checkContract) {
             console.warn(`Trade placement timed out for contract ${conId}. Deriv server didn't respond in time.`);
             updateActiveContracts(activeContractsRef.current.filter(c => c.id !== conId));
+            delete pendingHLPredictionMetaRef.current[conId];
             addToast("Trade Execution Timeout: Deriv server is not responding. Please check your token scopes or network connection.", "warning");
           }
         }, 10000);

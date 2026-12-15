@@ -527,6 +527,19 @@ import {
   computePredictionStats,
   windowFromCandles
 } from "./src/mt5PredictionLedger";
+import {
+  recordHLPrediction,
+  listHLPredictions,
+  resolveHLPrediction,
+  computeHLPredictionStats,
+} from "./src/higherLowerPredictionLedger";
+import {
+  recordACCUPrediction,
+  listACCUPredictions,
+  resolveACCUPrediction,
+  computeACCUPredictionStats,
+} from "./src/accumulatorPredictionLedger";
+import { computeCalibratedStake } from "./src/utils/calibratedSizing";
 import { ObservedWindow, PredictionQuality } from "./src/mt5PredictionTypes";
 import {
   fitCalibration,
@@ -6296,6 +6309,194 @@ Return strictly JSON matching the schema.`;
       });
     } catch (err: any) {
       console.error("[MT5 LEDGER] Read failed:", err);
+      return res.status(500).json({ success: false, error: err?.message || String(err) });
+    }
+  });
+
+  // ============================================================
+  // Higher/Lower prediction ledger — record every autopilot trade that
+  // cleared the decision/risk gate, resolve it the moment Deriv reports a
+  // real WON/LOST settlement, and expose a calibrated-sizing multiplier that
+  // scales stake by measured hit rate vs. the gate's own assumed win rate.
+  // ============================================================
+  app.post("/api/higher-lower/predictions", (req, res) => {
+    try {
+      const b = req.body || {};
+      const contractId = String(b.contractId || "").trim();
+      const symbol = String(b.symbol || "").trim();
+      const direction = String(b.direction || "").toUpperCase();
+      const entryPrice = Number(b.entryPrice);
+      const stake = Number(b.stake);
+      const payout = Number(b.payout);
+
+      if (!contractId || !symbol || (direction !== "HIGHER" && direction !== "LOWER")) {
+        return res.status(400).json({ success: false, error: "contractId, symbol and direction (HIGHER|LOWER) are required" });
+      }
+      if (!Number.isFinite(entryPrice) || !Number.isFinite(stake) || !Number.isFinite(payout)) {
+        return res.status(400).json({ success: false, error: "entryPrice, stake and payout must be numeric" });
+      }
+
+      const validQualities = ["PERFECT", "HIGH_PROBABILITY", "VALID", "POOR"];
+      const quality = String(b.setupQuality || "VALID").toUpperCase();
+
+      const record = recordHLPrediction({
+        contractId,
+        symbol,
+        direction: direction as "HIGHER" | "LOWER",
+        entryPrice,
+        barrierOffset: Number(b.barrierOffset) || 0,
+        stake,
+        payout,
+        confidencePct: Number(b.confidencePct) || 0,
+        setupQuality: (validQualities.includes(quality) ? quality : "VALID") as any,
+        decisionScore: b.decisionScore != null ? Number(b.decisionScore) : null,
+        targetWinProbability: b.targetWinProbability != null ? Number(b.targetWinProbability) : null,
+        durationValue: Number(b.durationValue) || 0,
+        durationUnit: b.durationUnit === "m" ? "m" : "t",
+      });
+
+      console.log(`[HL LEDGER] Recorded ${record.direction} ${record.symbol} contract ${record.contractId} (${record.setupQuality}, conf ${record.confidencePct}%) — observing for settlement.`);
+      return res.json({ success: true, prediction: record });
+    } catch (err: any) {
+      console.error("[HL LEDGER] Record failed:", err);
+      return res.status(500).json({ success: false, error: err?.message || String(err) });
+    }
+  });
+
+  app.post("/api/higher-lower/predictions/:contractId/resolve", (req, res) => {
+    try {
+      const contractId = String(req.params.contractId || "").trim();
+      const b = req.body || {};
+      const status = String(b.status || "").toUpperCase();
+      const exitPrice = Number(b.exitPrice);
+      const profit = Number(b.profit);
+
+      if (!contractId || (status !== "WIN" && status !== "LOSS" && status !== "VOID")) {
+        return res.status(400).json({ success: false, error: "contractId and status (WIN|LOSS|VOID) are required" });
+      }
+      if (!Number.isFinite(exitPrice) || !Number.isFinite(profit)) {
+        return res.status(400).json({ success: false, error: "exitPrice and profit must be numeric" });
+      }
+
+      const resolved = resolveHLPrediction({ contractId, status: status as "WIN" | "LOSS" | "VOID", exitPrice, profit });
+      if (!resolved) {
+        return res.status(404).json({ success: false, error: `No pending prediction found for contract ${contractId}` });
+      }
+      console.log(`[HL LEDGER] Resolved contract ${contractId} -> ${resolved.status} (profit ${resolved.profit}).`);
+      return res.json({ success: true, prediction: resolved });
+    } catch (err: any) {
+      console.error("[HL LEDGER] Resolve failed:", err);
+      return res.status(500).json({ success: false, error: err?.message || String(err) });
+    }
+  });
+
+  app.get("/api/higher-lower/predictions", (req, res) => {
+    try {
+      const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 25));
+      const records = listHLPredictions();
+      const stats = computeHLPredictionStats(records);
+      const baseStake = Number(req.query.baseStake) || 0;
+      const sizing = baseStake > 0
+        ? computeCalibratedStake({
+            baseStake,
+            measuredHitRatePct: stats.hitRatePct,
+            assumedWinRatePct: stats.avgAssumedWinRatePct ?? 70,
+            sampleSize: stats.wins + stats.losses,
+          })
+        : null;
+      return res.json({ success: true, stats, sizing, predictions: records.slice(-limit).reverse() });
+    } catch (err: any) {
+      console.error("[HL LEDGER] Read failed:", err);
+      return res.status(500).json({ success: false, error: err?.message || String(err) });
+    }
+  });
+
+  // ============================================================
+  // Accumulators prediction ledger — record each autopilot entry's
+  // EV-optimal hold length / Wilson survival estimate, resolve it against
+  // Deriv's real contract close, and expose the same calibrated-sizing
+  // multiplier used for Higher/Lower.
+  // ============================================================
+  app.post("/api/accumulators/predictions", (req, res) => {
+    try {
+      const b = req.body || {};
+      const contractId = String(b.contractId || "").trim();
+      const symbol = String(b.symbol || "").trim();
+      const growthRate = Number(b.growthRate);
+      const stake = Number(b.stake);
+      const predictedHoldTicks = Number(b.predictedHoldTicks);
+      const wilsonSurvivalAtHold = Number(b.wilsonSurvivalAtHold);
+
+      if (!contractId || !symbol) {
+        return res.status(400).json({ success: false, error: "contractId and symbol are required" });
+      }
+      if (![growthRate, stake, predictedHoldTicks, wilsonSurvivalAtHold].every(Number.isFinite)) {
+        return res.status(400).json({ success: false, error: "growthRate, stake, predictedHoldTicks and wilsonSurvivalAtHold must be numeric" });
+      }
+
+      const record = recordACCUPrediction({
+        contractId,
+        symbol,
+        growthRate,
+        stake,
+        predictedHoldTicks,
+        wilsonSurvivalAtHold,
+        targetProfitDollar: Number(b.targetProfitDollar) || 0,
+        ev: Number(b.ev) || 0,
+        sampleSize: Number(b.sampleSize) || 0,
+      });
+
+      console.log(`[ACCU LEDGER] Recorded ${record.symbol} contract ${record.contractId} — predicted hold ${record.predictedHoldTicks} ticks (Wilson survival ${(record.wilsonSurvivalAtHold * 100).toFixed(1)}%).`);
+      return res.json({ success: true, prediction: record });
+    } catch (err: any) {
+      console.error("[ACCU LEDGER] Record failed:", err);
+      return res.status(500).json({ success: false, error: err?.message || String(err) });
+    }
+  });
+
+  app.post("/api/accumulators/predictions/:contractId/resolve", (req, res) => {
+    try {
+      const contractId = String(req.params.contractId || "").trim();
+      const b = req.body || {};
+      const actualTicksSurvived = Number(b.actualTicksSurvived);
+      const actualProfit = Number(b.actualProfit);
+
+      if (!contractId) {
+        return res.status(400).json({ success: false, error: "contractId is required" });
+      }
+      if (!Number.isFinite(actualTicksSurvived) || !Number.isFinite(actualProfit)) {
+        return res.status(400).json({ success: false, error: "actualTicksSurvived and actualProfit must be numeric" });
+      }
+
+      const resolved = resolveACCUPrediction({ contractId, actualTicksSurvived, actualProfit });
+      if (!resolved) {
+        return res.status(404).json({ success: false, error: `No pending prediction found for contract ${contractId}` });
+      }
+      console.log(`[ACCU LEDGER] Resolved contract ${contractId} -> ${resolved.status} (profit ${resolved.actualProfit}).`);
+      return res.json({ success: true, prediction: resolved });
+    } catch (err: any) {
+      console.error("[ACCU LEDGER] Resolve failed:", err);
+      return res.status(500).json({ success: false, error: err?.message || String(err) });
+    }
+  });
+
+  app.get("/api/accumulators/predictions", (req, res) => {
+    try {
+      const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 25));
+      const records = listACCUPredictions();
+      const stats = computeACCUPredictionStats(records);
+      const baseStake = Number(req.query.baseStake) || 0;
+      const sizing = baseStake > 0
+        ? computeCalibratedStake({
+            baseStake,
+            measuredHitRatePct: stats.hitRatePct,
+            assumedWinRatePct: stats.avgAssumedWinRatePct ?? 90,
+            sampleSize: stats.wins + stats.losses,
+          })
+        : null;
+      return res.json({ success: true, stats, sizing, predictions: records.slice(-limit).reverse() });
+    } catch (err: any) {
+      console.error("[ACCU LEDGER] Read failed:", err);
       return res.status(500).json({ success: false, error: err?.message || String(err) });
     }
   });
