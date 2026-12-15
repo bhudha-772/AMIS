@@ -120,6 +120,12 @@ const AUTOPILOT_MIN_SAMPLES = 50;
 // Higher/Lower Martingale streak cap - protects capital on an unexpected
 // regime shift rather than assuming the historical odds still hold forever.
 const AUTOPILOT_MAX_CONSECUTIVE_LOSSES = 5;
+// Risk-management conventions pulled from real research (Deriv's own guide +
+// independent strategy writeups) - these don't create positive EV, they just
+// bound variance/ruin. Default to the middle of each researched range.
+const DEFAULT_BANKROLL_PCT = 1.5; // researched range: 1-2% of balance per trade
+const DEFAULT_SESSION_PROFIT_LOCK_PCT = 8; // researched range: 5-10% of session-start balance
+const DEFAULT_SESSION_STOP_LOSS_PCT = 17.5; // researched range: 15-20% of session-start balance
 // Don't search hold-lengths past this many ticks - past this point so few
 // historical contracts survive that any apparent edge is just noise.
 const MAX_HOLD_TICKS_SEARCHED = 15;
@@ -367,6 +373,16 @@ export function DerivAccumulatorTrader() {
   const [growthRate, setGrowthRate] = useState<number>(0.01);
   const [takeProfit, setTakeProfit] = useState<string>("");
 
+  // --- Bankroll-% staking + session profit-lock/stop-loss: risk management,
+  // not an edge generator. Bounds variance/ruin regardless of whether any
+  // given strategy has real EV. ---
+  const [useBankrollStaking, setUseBankrollStaking] = useState<boolean>(false);
+  const [bankrollPct, setBankrollPct] = useState<number>(DEFAULT_BANKROLL_PCT);
+  const [sessionProfitLockPct, setSessionProfitLockPct] = useState<number>(DEFAULT_SESSION_PROFIT_LOCK_PCT);
+  const [sessionStopLossPct, setSessionStopLossPct] = useState<number>(DEFAULT_SESSION_STOP_LOSS_PCT);
+  const [sessionStartBalance, setSessionStartBalance] = useState<number | null>(null);
+  const [sessionHaltReason, setSessionHaltReason] = useState<"profit_lock" | "stop_loss" | null>(null);
+
   // --- Autopilot: sell-at-first-profit strategy, gated on Deriv's own real
   // survival-tick data (see computeAccuStrategyStats) ---
   const [autoPilotEnabled, setAutoPilotEnabled] = useState<boolean>(false);
@@ -424,10 +440,16 @@ export function DerivAccumulatorTrader() {
   useEffect(() => {
     activeAssetRef.current = activeAsset;
   }, [activeAsset]);
-  const stakeRef = useRef<number>(stake);
+  // When bankroll-% staking is on, the effective stake tracks the live
+  // balance instead of a flat dollar amount - recomputed any time balance,
+  // the flat stake, or the mode/percentage changes.
+  const effectiveStake = useBankrollStaking
+    ? Math.max(1, Math.round(balance * (bankrollPct / 100) * 100) / 100)
+    : stake;
+  const stakeRef = useRef<number>(effectiveStake);
   useEffect(() => {
-    stakeRef.current = stake;
-  }, [stake]);
+    stakeRef.current = effectiveStake;
+  }, [effectiveStake]);
   const growthRateRef = useRef<number>(growthRate);
   useEffect(() => {
     growthRateRef.current = growthRate;
@@ -1136,6 +1158,46 @@ export function DerivAccumulatorTrader() {
       ),
     );
   }, [closedContracts, addToast]);
+
+  // Capture the session's starting balance the first time autopilot is
+  // turned on, so session P&L can be measured against it. Resetting happens
+  // explicitly via handleResetSession, not automatically, so a session spans
+  // intentional on/off toggles rather than restarting every time.
+  useEffect(() => {
+    if (autoPilotEnabled && sessionStartBalance === null) {
+      setSessionStartBalance(balance);
+      setSessionHaltReason(null);
+    }
+  }, [autoPilotEnabled, sessionStartBalance, balance]);
+
+  const handleResetSession = () => {
+    setSessionStartBalance(balance);
+    setSessionHaltReason(null);
+  };
+
+  // Session profit-lock / stop-loss: pure risk management, not an edge. Pauses
+  // autopilot once realized session P&L crosses either bound, same spirit as
+  // the consecutive-loss stop above but measured in dollars/balance rather
+  // than streak length - catches a slow bleed of small losses just as well
+  // as a sudden streak.
+  useEffect(() => {
+    if (!autoPilotEnabled || sessionStartBalance === null || sessionStartBalance <= 0) return;
+    const sessionPnl = balance - sessionStartBalance;
+    const sessionPnlPct = sessionPnl / sessionStartBalance;
+    if (sessionPnlPct >= sessionProfitLockPct / 100) {
+      setAutoPilotEnabled(false);
+      setSessionHaltReason("profit_lock");
+      addToast(
+        `Session profit lock hit: +$${sessionPnl.toFixed(2)} (+${(sessionPnlPct * 100).toFixed(1)}%). Autopilot paused.`,
+      );
+    } else if (sessionPnlPct <= -(sessionStopLossPct / 100)) {
+      setAutoPilotEnabled(false);
+      setSessionHaltReason("stop_loss");
+      addToast(
+        `Session stop-loss hit: -$${Math.abs(sessionPnl).toFixed(2)} (-${(sessionPnlPct * 100).toFixed(1)}%). Autopilot paused.`,
+      );
+    }
+  }, [balance, autoPilotEnabled, sessionStartBalance, sessionProfitLockPct, sessionStopLossPct, addToast]);
 
   const handleBuy = () => {
     if (!proposal) return;
@@ -2053,21 +2115,112 @@ export function DerivAccumulatorTrader() {
 
             {/* Stake Input */}
             <div className="space-y-1.5">
-              <span className="text-[10px] text-slate-400 uppercase font-black block tracking-wider">
-                Stake Amount (USD)
-              </span>
-              <div className="flex items-center bg-slate-50 border border-slate-200 rounded-xl shadow-xs">
-                <span className="px-3 text-slate-400 font-black font-mono">$</span>
-                <input
-                  type="number"
-                  min="1"
-                  disabled={!!openContract}
-                  value={stake}
-                  onChange={(e) => setStake(Math.max(1, Number(e.target.value)))}
-                  className="w-full bg-transparent py-2.5 border-none text-slate-800 font-black text-sm font-mono focus:outline-none disabled:opacity-50"
-                />
-                <span className="px-3 text-[10px] text-slate-400 font-black font-mono">USD</span>
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] text-slate-400 uppercase font-black block tracking-wider">
+                  Stake Amount (USD)
+                </span>
+                <label className="flex items-center gap-1.5 text-[9px] text-slate-500 font-bold uppercase cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={useBankrollStaking}
+                    onChange={(e) => setUseBankrollStaking(e.target.checked)}
+                    className="cursor-pointer"
+                  />
+                  Bankroll %
+                </label>
               </div>
+              {useBankrollStaking ? (
+                <div className="space-y-1">
+                  <div className="flex items-center bg-slate-50 border border-slate-200 rounded-xl shadow-xs">
+                    <input
+                      type="number"
+                      min="0.1"
+                      step="0.1"
+                      max="100"
+                      value={bankrollPct}
+                      onChange={(e) => setBankrollPct(Math.max(0.1, Math.min(100, Number(e.target.value))))}
+                      className="w-full bg-transparent py-2.5 pl-3 border-none text-slate-800 font-black text-sm font-mono focus:outline-none"
+                    />
+                    <span className="px-3 text-[10px] text-slate-400 font-black font-mono">% of balance</span>
+                  </div>
+                  <p className="text-[9px] text-slate-400 font-mono">
+                    = ${effectiveStake.toFixed(2)} of ${balance.toFixed(2)} balance (researched convention: 1-2%)
+                  </p>
+                </div>
+              ) : (
+                <div className="flex items-center bg-slate-50 border border-slate-200 rounded-xl shadow-xs">
+                  <span className="px-3 text-slate-400 font-black font-mono">$</span>
+                  <input
+                    type="number"
+                    min="1"
+                    disabled={!!openContract}
+                    value={stake}
+                    onChange={(e) => setStake(Math.max(1, Number(e.target.value)))}
+                    className="w-full bg-transparent py-2.5 border-none text-slate-800 font-black text-sm font-mono focus:outline-none disabled:opacity-50"
+                  />
+                  <span className="px-3 text-[10px] text-slate-400 font-black font-mono">USD</span>
+                </div>
+              )}
+            </div>
+
+            {/* Session Profit-Lock / Stop-Loss (risk management, not an edge) */}
+            <div className="space-y-1.5">
+              <span className="text-[10px] text-slate-400 uppercase font-black block tracking-wider">
+                Session Profit-Lock / Stop-Loss
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                <div className="flex items-center bg-slate-50 border border-slate-200 rounded-xl shadow-xs">
+                  <input
+                    type="number"
+                    min="0.1"
+                    step="0.5"
+                    value={sessionProfitLockPct}
+                    onChange={(e) => setSessionProfitLockPct(Math.max(0.1, Number(e.target.value)))}
+                    className="w-full bg-transparent py-2 pl-3 border-none text-emerald-700 font-black text-xs font-mono focus:outline-none"
+                  />
+                  <span className="px-2 text-[9px] text-slate-400 font-black font-mono">% lock</span>
+                </div>
+                <div className="flex items-center bg-slate-50 border border-slate-200 rounded-xl shadow-xs">
+                  <input
+                    type="number"
+                    min="0.1"
+                    step="0.5"
+                    value={sessionStopLossPct}
+                    onChange={(e) => setSessionStopLossPct(Math.max(0.1, Number(e.target.value)))}
+                    className="w-full bg-transparent py-2 pl-3 border-none text-rose-700 font-black text-xs font-mono focus:outline-none"
+                  />
+                  <span className="px-2 text-[9px] text-slate-400 font-black font-mono">% stop</span>
+                </div>
+              </div>
+              {sessionStartBalance !== null ? (
+                <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-[10px] font-mono">
+                  <span className="text-slate-500">
+                    Session P&amp;L (from ${sessionStartBalance.toFixed(2)})
+                    {sessionHaltReason && (
+                      <span className="text-rose-500 font-black">
+                        {" "}· paused ({sessionHaltReason === "profit_lock" ? "profit lock" : "stop loss"})
+                      </span>
+                    )}
+                  </span>
+                  <span className={`font-black ${balance - sessionStartBalance >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
+                    {balance - sessionStartBalance >= 0 ? "+" : ""}${(balance - sessionStartBalance).toFixed(2)}{" "}
+                    ({((balance - sessionStartBalance) / sessionStartBalance * 100).toFixed(1)}%)
+                  </span>
+                </div>
+              ) : (
+                <p className="text-[9px] text-slate-400 font-mono">No active session yet - starts when autopilot is first enabled.</p>
+              )}
+              <button
+                type="button"
+                onClick={handleResetSession}
+                className="w-full text-[9px] text-slate-500 hover:text-slate-700 font-bold uppercase tracking-wider cursor-pointer underline"
+              >
+                Reset Session
+              </button>
+              <p className="text-[9px] text-slate-400 leading-relaxed">
+                Bounds variance/ruin - does not change expected value. Autopilot auto-pauses when realized
+                session P&amp;L crosses either bound; re-enable manually after reviewing.
+              </p>
             </div>
 
             {/* Take Profit Input (manual trading - autopilot sets this itself) */}
