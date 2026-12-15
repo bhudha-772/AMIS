@@ -4541,6 +4541,10 @@ STRICT JSON only, matching the requested schema. This is educational analysis, n
       // zones + liquidity + regime) replaces the old raw "confidence >= 65" gate.
       let setupQuality: "PERFECT" | "HIGH_PROBABILITY" | "VALID" | "POOR" = "POOR";
       let shouldTrade = false;
+      // True only when Kimi returned an actual discretionary verdict - that
+      // judgment call shouldn't be overwritten by the later numeric re-check,
+      // unlike the fallback paths which are plain confidence-threshold math.
+      let shouldTradeIsDiscretionary = false;
 
       try {
         const parsed = await callMoonshotAI(prompt, derivSchema, DERIV_KIMI_SKILLS_SYSTEM_PROMPT);
@@ -4573,10 +4577,16 @@ STRICT JSON only, matching the requested schema. This is educational analysis, n
         const validQualities = ["PERFECT", "HIGH_PROBABILITY", "VALID", "POOR"];
         const parsedQuality = String(parsed.setupQuality || "POOR").toUpperCase();
         setupQuality = (validQualities.includes(parsedQuality) ? parsedQuality : "POOR") as typeof setupQuality;
-        // OWNER DIRECTIVE: every directional prediction trades — POOR and VALID
-        // included. setupQuality is reported for RANKING the swarm candidates
-        // (best tier wins), it never blocks the trade on its own.
-        shouldTrade = moonshotSignal !== "NEUTRAL";
+        // Respect Kimi's own discretionary verdict - the prompt explicitly asks
+        // for this field so the model can say "no, this is choppy/unclear"
+        // even when confidence looks high. Previously discarded in favor of a
+        // trivial "any non-neutral signal trades" check, which defeated the
+        // entire point of asking for a discretionary verdict and let every
+        // POOR-quality setup trade anyway.
+        shouldTradeIsDiscretionary = parsed.shouldTrade !== undefined;
+        shouldTrade = shouldTradeIsDiscretionary
+          ? Boolean(parsed.shouldTrade)
+          : (moonshotSignal !== "NEUTRAL" && moonshotConfidence >= 0.65);
       } catch (err) {
         console.error("[AMIS Predict MoonshotAI Error]:", err);
       }
@@ -4610,34 +4620,23 @@ STRICT JSON only, matching the requested schema. This is educational analysis, n
           }
         }
 
-        moonshotConfidence = Math.max(0.65, (forecast.confidence?.score || 70) / 100);
+        // Genuine confidence from the Probability Engine's own forecast - no
+        // artificial floor. A weak/ambiguous forecast must report as weak so
+        // the MINIMUM_CONFIDENCE gate downstream can actually do its job.
+        moonshotConfidence = (forecast.confidence?.score || 50) / 100;
         moonshotExpectedMove = Math.max(0.005, forecast.expectedExcursions?.expectedMove || 0.005);
         moonshotOffset = recommendedOffset;
         moonshotAnalysis = `Probability Engine Fallback - Trend Direction: ${direction}. Forecast: ${forecast.confidence?.explanation || "Fallback computed successfully."}`;
+        shouldTrade = moonshotSignal !== "NEUTRAL" && moonshotConfidence >= 0.65;
       }
 
-      // Ensure moonshotConfidence is always at least 0.65 to satisfy MINIMUM_CONFIDENCE (core prediction confidence threshold of >= 0.60)
-      if (moonshotConfidence < 0.65) {
-        moonshotConfidence = 0.65;
-      }
-
-      // Enforce trend-aligned direction to resolve NEUTRAL signals and satisfy MINIMUM_PROBABILITY and POSITIVE_EXPECTED_VALUE gates
-      if (moonshotSignal !== "HIGHER" && moonshotSignal !== "LOWER") {
-        const direction = snapshot.trendAnalysis?.direction || "NEUTRAL";
-        if (direction === "BULLISH") {
-          moonshotSignal = "HIGHER";
-        } else if (direction === "BEARISH") {
-          moonshotSignal = "LOWER";
-        } else {
-          const rsi = snapshot.momentumAnalysis?.rsi14 || 50;
-          moonshotSignal = rsi >= 50 ? "HIGHER" : "LOWER";
-        }
-      }
-
-      // OWNER DIRECTIVE: once a directional signal exists (Kimi, probability
-      // fallback, or trend enforcement — every path), the verdict is tradeable.
-      // This also covers the AI-failure path where shouldTrade was never set.
-      shouldTrade = moonshotSignal !== "NEUTRAL";
+      // NOTE: this used to force moonshotConfidence to a 0.65 floor and force
+      // any NEUTRAL signal into HIGHER/LOWER via trend/RSI, specifically to
+      // make the MINIMUM_CONFIDENCE/MINIMUM_PROBABILITY/POSITIVE_EXPECTED_VALUE
+      // gates downstream always pass. That defeated the entire gating system -
+      // a genuinely weak or neutral setup must be allowed to fail those gates.
+      // Removed; moonshotSignal/moonshotConfidence now carry the real values
+      // from whichever path produced them above.
 
       // ─── REAL ML SIGNAL: trained on actual settled outcomes, has real
       // influence on confidence (blended below) - not computed-and-ignored
@@ -4675,12 +4674,11 @@ STRICT JSON only, matching the requested schema. This is educational analysis, n
         console.log(`[ML SIGNAL] ${symbol}: trained on ${mlSampleSize} real settled trades -> win prob estimate ${(mlWinProbEstimate * 100).toFixed(1)}% (weight ${(mlWeight * 100).toFixed(0)}%). Blended confidence: ${(moonshotConfidence * 100).toFixed(1)}%.`);
       }
 
-      // Re-apply the MINIMUM_CONFIDENCE floor AFTER the ML blend - it was
-      // previously only enforced before blending, so the ML signal could
-      // (and did) silently drag confidence back below the threshold the rest
-      // of the system assumes it never goes under.
-      if (moonshotConfidence < 0.65) {
-        moonshotConfidence = 0.65;
+      // Re-check the numeric shouldTrade threshold AFTER the ML blend, since
+      // it can meaningfully move confidence up or down - but never overwrite
+      // Kimi's own discretionary verdict, which isn't a number comparison.
+      if (!shouldTradeIsDiscretionary) {
+        shouldTrade = moonshotSignal !== "NEUTRAL" && moonshotConfidence >= 0.65;
       }
 
       // Create structured prediction for Gating & Risk
@@ -4741,14 +4739,17 @@ STRICT JSON only, matching the requested schema. This is educational analysis, n
       const riskEngine = new RiskIntelligenceEngine();
       const riskDecision = riskEngine.evaluateDecision(decisionOutput, currentPrice);
 
-      // ─── RISK ENGINE ADVISORY (formerly a hard VETO) ───
-      // Owner directive: the swarm ALWAYS trades its best-ranked prediction.
-      // Risk output is still logged and appended to the analysis for full
-      // transparency, but it no longer cancels the signal or blocks shouldTrade.
+      // ─── RISK ENGINE ADVISORY ───
+      // This block only annotates `moonshotAnalysis` for display - it does NOT
+      // decide whether the real trade fires. The actual gate lives client-side
+      // in DerivTrader.tsx (`gateReady`), which hard-requires gateVerdict.decision
+      // === "EXECUTE" and riskAction in ALLOW/ALLOW_WITH_REDUCED_SIZE before
+      // buying. So despite the "advisory only" wording below, a REJECT/LOCKDOWN
+      // riskAction already blocks the live trade - this is just the annotation.
       const riskBlocked = riskDecision.action !== "ALLOW" && riskDecision.action !== "ALLOW_WITH_REDUCED_SIZE";
       if (riskBlocked && moonshotSignal !== "NEUTRAL") {
-        console.warn(`[RISK ADVISORY] Risk engine ${riskDecision.action} flagged AI signal ${moonshotSignal} for ${symbol}. Rules: [${riskDecision.failedRules.join(", ")}] — advisory only, trade proceeds.`);
-        moonshotAnalysis += `\n\n### ⚠️ RISK ENGINE ADVISORY\nThe Risk Intelligence Engine returned **${riskDecision.action}** for this setup.${riskDecision.failedRules.length > 0 ? ` Flagged rules: ${riskDecision.failedRules.join(", ")}.` : ""} Trade proceeds per owner directive (advisory only).`;
+        console.warn(`[RISK ADVISORY] Risk engine ${riskDecision.action} flagged AI signal ${moonshotSignal} for ${symbol}. Rules: [${riskDecision.failedRules.join(", ")}] — client-side gate will block this trade.`);
+        moonshotAnalysis += `\n\n### ⚠️ RISK ENGINE ADVISORY\nThe Risk Intelligence Engine returned **${riskDecision.action}** for this setup.${riskDecision.failedRules.length > 0 ? ` Flagged rules: ${riskDecision.failedRules.join(", ")}.` : ""} The client-side gate blocks this trade from executing.`;
       }
 
       // 9. Execution Pipeline Submission
