@@ -51,6 +51,7 @@ import {
   minutesToHighImpactNews,
 } from "../utils/metaFeatures";
 import { calculateADX } from "../utils/technicalIndicators";
+import { ReversalExitWatcher, type TrendScan } from "../utils/reversalExit";
 import {
   TrendingUp,
   TrendingDown,
@@ -138,6 +139,7 @@ export interface ForexPosition {
   swap: number;
   commission: number;
   profit: number;
+  magic?: number; // who opened it: AMIS orders carry AMIS_MAGIC
 }
 
 export interface PendingOrder {
@@ -676,6 +678,8 @@ export function ForexMT5Trader() {
   useEffect(() => {
     localStorage.setItem("mt5_ai_autotrader_active", String(isAiAutoTraderActive));
   }, [isAiAutoTraderActive]);
+  const isAiAutoTraderActiveRef = useRef(isAiAutoTraderActive);
+  useEffect(() => { isAiAutoTraderActiveRef.current = isAiAutoTraderActive; }, [isAiAutoTraderActive]);
   const [aiNotification, setAiNotification] = useState<{
     id: string;
     title: string;
@@ -836,6 +840,10 @@ export function ForexMT5Trader() {
   //   - scanInFlightRef : stops overlapping scans from stacking up.
   const userPickedRef = useRef<boolean>(false);
   const matrixRef = useRef<typeof marketMatrix>([]);
+  // The last scan that really came from MT5. When the scanner fails, the server
+  // answers with random demo rows instead, and those must never close a real trade.
+  const realScanRef = useRef<TrendScan>({ scannedAt: 0, rows: [] });
+  const [reversalWatcher] = useState(() => new ReversalExitWatcher());
   const scanInFlightRef = useRef<boolean>(false);
   // Timestamp of the current in-flight scan. Used by the watchdog below to recover
   // from a promise that somehow never settled (network stack wedge, tab suspend…).
@@ -904,6 +912,7 @@ export function ForexMT5Trader() {
       });
 
       matrixRef.current = sortedRankings;
+      if (!data.demo_mode) realScanRef.current = { scannedAt: Date.now(), rows: sortedRankings };
       setMatrixDelta(nextDelta);
       setMarketMatrix(sortedRankings);
       setLastMatrixTs(Date.now());
@@ -1054,6 +1063,24 @@ export function ForexMT5Trader() {
 
   // LOAD PERSISTENT ACCOUNT CONFIG & AUTO-CONNECT ON MOUNT + PERIODIC REAL POSITION SYNC
   useEffect(() => {
+    const closeOnReversal = async (pos: ForexPosition) => {
+      const label = `Position #${pos.ticket} (${pos.symbol}, +$${pos.profit.toFixed(2)})`;
+      try {
+        const res = await fetchWithTimeout("/api/mt5/close", 20000, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ticket: pos.ticket })
+        });
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || `HTTP ${res.status}`);
+        setPositions(prev => prev.filter(p => p.ticket !== pos.ticket));
+        addLog(`[REVERSAL EARLY EXIT] Closed ${label}: the trend turned against it.`);
+      } catch (err: any) {
+        reversalWatcher.closeFailed(pos.ticket, Date.now());
+        addLog(`[REVERSAL EARLY EXIT] Close NOT confirmed for ${label}: ${err?.message || err}. Will retry in a minute.`);
+      }
+    };
+
     const fetchLiveAccountAndPositions = async () => {
       try {
         // fetchWithTimeout (gated + bounded) rather than bare fetch: an unbounded
@@ -1083,23 +1110,15 @@ export function ForexMT5Trader() {
           if (posData.success && Array.isArray(posData.positions)) {
             setPositions(posData.positions);
 
-            // Reversal Early Exit & Trailing Breakeven Circuit Breakers
+            // Reversal Early Exit. This effect runs once, so everything that changes
+            // is read from refs: plain state here would stay at its first-render value.
+            const exits: ForexPosition[] = isAiAutoTraderActiveRef.current
+              ? reversalWatcher.takeExits(posData.positions as ForexPosition[], realScanRef.current, Date.now())
+              : [];
+            exits.forEach(pos => void closeOnReversal(pos));
+
             for (const pos of posData.positions) {
-              const matrixRow = marketMatrix.find(m => m.symbol === pos.symbol);
-              if (matrixRow && pos.profit > 0.10 && pos.ticket) {
-                const currentBias = matrixRow.bias; // "BULLISH" or "BEARISH"
-                const isReversal = (pos.type === "BUY" && currentBias === "BEARISH") || (pos.type === "SELL" && currentBias === "BULLISH");
-
-                if (isReversal) {
-                  fetch("/api/mt5/close-position", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ ticket: pos.ticket })
-                  }).catch(() => { });
-
-                  addLog(`[REVERSAL EARLY EXIT] Closed Position #${pos.ticket} (${pos.symbol}) in Profit (+$${pos.profit.toFixed(2)}) due to Trend Reversal (${currentBias})!`);
-                }
-              }
+              if (exits.includes(pos)) continue; // already being closed
 
               // Trailing Breakeven Circuit Breaker: Auto-lock SL to entry + 1 pip when profit >= +$5.00
               if (pos.profit >= 5.0 && pos.ticket) {

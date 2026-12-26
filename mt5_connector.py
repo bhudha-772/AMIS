@@ -504,7 +504,8 @@ def get_positions():
                 "swap": pos.swap,
                 "commission": 0.0,
                 "time": pos.time,
-                "comment": pos.comment
+                "comment": pos.comment,
+                "magic": pos.magic
             })
         return {"success": True, "positions": result, "count": len(result)}
     except Exception as e:
