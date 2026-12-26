@@ -462,10 +462,21 @@ import {
   saveMT5AccountConfig,
   MT5AccountConfig
 } from "./src/persistence";
-import { exec } from "child_process";
-import { promisify } from "util";
-
-const execAsync = promisify(exec);
+import {
+  InputError,
+  createAccessGuard,
+  displayUrl,
+  isPortInUse,
+  loadAccessConfig,
+  parseCandleCount,
+  parsePriceLevel,
+  parseSymbol,
+  parseSymbolList,
+  parseTicket,
+  parseTimeframe,
+  parseTradeOrder,
+  runPython
+} from "./src/serverSecurity";
 import { computeHorizonForecast } from "./src/probabilityEngine";
 import {
   runHistoricalBacktest,
@@ -2585,20 +2596,17 @@ function isQuotaError(err: any): boolean {
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const access = loadAccessConfig(process.env);
+  if (await isPortInUse(access.port)) {
+    throw new Error(
+      `Port ${access.port} is already in use, by another program or by AMIS itself. ` +
+        "Close it, or set PORT to a different number."
+    );
+  }
 
+  // Must stay first: every route below, including real order placement, relies on it.
+  app.use(createAccessGuard(access));
   app.use(express.json());
-  
-  // Enable CORS for all routes
-  app.use((req, res, next) => {
-    res.header("Access-Control-Allow-Origin", "*");
-    res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization");
-    res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-    if (req.method === "OPTIONS") {
-      return res.sendStatus(200);
-    }
-    next();
-  });
   registerMlRoutes(app);
   registerStrategyRoutes(app);
   registerDecisionRoutes(app);
@@ -3260,7 +3268,7 @@ async function startServer() {
       try {
         const scriptPath = path.join(process.cwd(), "mt5_connector.py");
         console.log("[MT5 AUTH] Polling live terminal session via mt5_connector.py...");
-        const { stdout } = await execAsync("python \"" + scriptPath + "\"", { encoding: "utf8", timeout: 25000 });
+        const { stdout } = await runPython([scriptPath], { timeout: 25000 });
         const output = (stdout || "").trim();
         const lines = output.split("\n").map((l: string) => l.trim()).filter((l: string) => l.length > 0);
         let parsed: any = null;
@@ -3455,7 +3463,7 @@ async function startServer() {
         const scriptPath = path.join(process.cwd(), "mt5_connector.py");
         let output: string = "";
         try {
-          const { stdout } = await execAsync("python \"" + scriptPath + "\" ticks", { encoding: "utf8", timeout: 12000 });
+          const { stdout } = await runPython([scriptPath, "ticks"], { timeout: 12000 });
           output = (stdout || "").trim();
         } catch (execErr: any) {
           if (lastMt5TicksData && (Date.now() - lastMt5TicksTimestamp < 15000)) {
@@ -3505,9 +3513,14 @@ async function startServer() {
   const mt5CandlesInFlight = new Map<string, Promise<any>>();
 
   app.get("/api/mt5/candles", async (req, res) => {
-    const symbol = (req.query.symbol as string) || "EURUSDm";
-    const timeframe = (req.query.timeframe as string) || "M15";
-    const count = parseInt((req.query.count as string) || "100", 10);
+    let symbol: string, timeframe: string, count: number;
+    try {
+      symbol = parseSymbol(req.query.symbol || "EURUSDm");
+      timeframe = parseTimeframe(req.query.timeframe || "M15");
+      count = parseCandleCount(req.query.count || "100");
+    } catch (err: any) {
+      return res.status(400).json({ success: false, error: err.message, candles: [] });
+    }
     const cacheKey = `${symbol}|${timeframe}|${count}`;
     const now = Date.now();
 
@@ -3527,10 +3540,7 @@ async function startServer() {
         const scriptPath = path.join(process.cwd(), "mt5_connector.py");
         let output: string = "";
         try {
-          const { stdout } = await execAsync(
-            "python \"" + scriptPath + "\" candles " + symbol + " " + timeframe + " " + count,
-            { encoding: "utf8", timeout: 12000 }
-          );
+          const { stdout } = await runPython([scriptPath, "candles", symbol, timeframe, String(count)], { timeout: 12000 });
           output = (stdout || "").trim();
         } catch (execErr: any) {
           if (execErr?.stdout) {
@@ -5334,25 +5344,13 @@ app.get("/api/moonshot/status/:sessionId", (req, res) => {
 // Enhanced MT5 trading execution endpoint
 app.post("/api/mt5/trade", async (req, res) => {
   try {
-    const symbol = req.body.symbol;
-    const direction = String(req.body.direction || req.body.action || "").trim().toUpperCase();
-    const volume = parseFloat(req.body.volume) || 0.01;
-    const tp = parseFloat(req.body.tp) || 0;
-    const sl = parseFloat(req.body.sl) || 0;
-    const comment = req.body.comment || "AI Generated";
-    
-    if (!symbol || !direction || !volume) {
-      return res.status(400).json({
-        success: false,
-        error: "Missing required parameters: symbol, direction/action, volume"
-      });
-    }
-    
-    // Execute trade via MT5 connector: sys.argv[2]=symbol, [3]=direction, [4]=volume, [5]=tp, [6]=sl, [7]=comment
-    const pythonCmd = `python mt5_connector.py trade ${symbol} ${direction} ${volume} ${tp} ${sl} "${comment}"`;
-    
+    const { symbol, direction, volume, tp, sl, comment } = parseTradeOrder(req.body);
+
     try {
-      const { stdout, stderr } = await execAsync(pythonCmd, { encoding: "utf-8", maxBuffer: 1024 * 1024 * 5, timeout: 15000 });
+      const { stdout, stderr } = await runPython(
+        ["mt5_connector.py", "trade", symbol, direction, String(volume), String(tp), String(sl), comment],
+        { maxBuffer: 1024 * 1024 * 5, timeout: 15000 }
+      );
       if (!stdout) {
         console.error("[MT5 TRADE ERROR]", stderr);
         return res.status(500).json({
@@ -5395,6 +5393,7 @@ app.post("/api/mt5/trade", async (req, res) => {
       });
     }
   } catch (error: any) {
+    if (error instanceof InputError) return res.status(400).json({ success: false, error: error.message });
     console.error("[MT5 TRADE CONTROLLER ERROR]", error);
     return res.status(500).json({
       success: false,
@@ -5414,10 +5413,8 @@ app.post("/api/mt5/trade", async (req, res) => {
   const MT5_SCAN_CACHE_TTL_MS = 6000; // 6s TTL: frontend polls every 5s, prevents spawning python 12x/min
 
   async function performMT5Scan(exclude: string): Promise<any> {
-    const pythonCmd = exclude ? "python mt5_scanner.py scan " + exclude : "python mt5_scanner.py scan";
     try {
-      const { stdout } = await execAsync(pythonCmd, {
-        encoding: "utf-8",
+      const { stdout } = await runPython(["mt5_scanner.py", "scan", ...(exclude ? [exclude] : [])], {
         maxBuffer: 1024 * 1024 * 10,
         timeout: 15000 // 15s max: Python startup capped at 12s, so always yields cleanly before client 60s timeout
       });
@@ -5490,7 +5487,12 @@ app.post("/api/mt5/trade", async (req, res) => {
 
   // GET route for Scanning all MT5 markets to find the top performer with enhanced analysis (Async)
   app.get("/api/mt5/scan", async (req, res) => {
-    const exclude = typeof req.query.exclude === "string" ? req.query.exclude : "";
+    let exclude: string;
+    try {
+      exclude = parseSymbolList(req.query.exclude);
+    } catch (err: any) {
+      return res.status(400).json({ success: false, error: err.message });
+    }
     const cacheKey = exclude || "__all__";
     const now = Date.now();
 
@@ -5540,10 +5542,7 @@ app.post("/api/mt5/trade", async (req, res) => {
       console.log("[MT5] Starting enhanced market scan with price action analysis");
       
       // Execute the enhanced MT5 scanner with timeout
-      const { stdout, stderr } = await execAsync(
-        "python \"" + path.join(__dirname, "mt5_scanner.py") + "\" scan",
-        { timeout: 15000 }
-      );
+      const { stdout, stderr } = await runPython(["mt5_scanner.py", "scan"], { timeout: 15000, maxBuffer: 1024 * 1024 * 10 });
 
       if (stderr) {
         console.error("[MT5 SCAN ERROR]", stderr);
@@ -5586,22 +5585,26 @@ app.post("/api/mt5/trade", async (req, res) => {
   // POST route for modifying an active MT5 position's SL/TP (Trailing Breakeven Lock)
   // async exec, not execSync — a blocking call here would freeze ALL other endpoints
   // (ticks/scan/summary) for up to 10s exactly when a trade is being managed.
-  app.post("/api/mt5/modify-position", (req, res) => {
-    const { ticket, sl, tp } = req.body;
-    if (!ticket) return res.status(400).json({ success: false, error: "Missing position ticket" });
-    const pythonCmd = "python mt5_connector.py modify " + ticket + " " + (sl || 0) + " " + (tp || 0);
-    exec(pythonCmd, { encoding: "utf-8", timeout: 10000 }, (err, stdout) => {
-      if (err) {
-        console.error("[MT5 MODIFY ERROR]", err.message);
-        return res.status(500).json({ success: false, error: "Failed to modify MT5 position." });
-      }
-      try {
-        return res.json(JSON.parse((stdout || "").trim()));
-      } catch {
-        return res.status(500).json({ success: false, error: "Failed to modify MT5 position." });
-      }
+  async function sendPositionCommand(res: express.Response, failure: string, buildArgs: () => string[]) {
+    try {
+      const { stdout } = await runPython(["mt5_connector.py", ...buildArgs()], { timeout: 10000 });
+      return res.json(JSON.parse(stdout.trim()));
+    } catch (err: any) {
+      if (err instanceof InputError) return res.status(400).json({ success: false, error: err.message });
+      console.error("[MT5 POSITION ERROR]", failure, err.message);
+      return res.status(500).json({ success: false, error: failure });
+    }
+  }
+
+  // sl and tp are both required: MT5 replaces both, so a missing one would
+  // silently remove that protection from the open position.
+  const modifyPosition = (req: express.Request, res: express.Response) =>
+    sendPositionCommand(res, "Failed to modify position on MT5.", () => {
+      const { ticket, sl, tp } = req.body || {};
+      return ["modify", parseTicket(ticket), String(parsePriceLevel(sl, "sl")), String(parsePriceLevel(tp, "tp"))];
     });
-  });
+
+  app.post("/api/mt5/modify-position", modifyPosition);
 
   // GET route for fetching real open positions from MT5 terminal.
   //
@@ -5634,7 +5637,7 @@ app.post("/api/mt5/trade", async (req, res) => {
 
     mt5PositionsInFlight = (async () => {
       try {
-        const { stdout } = await execAsync("python mt5_connector.py positions", { encoding: "utf8", timeout: 10000 });
+        const { stdout } = await runPython(["mt5_connector.py", "positions"], { timeout: 10000 });
         const output = (stdout || "").trim();
         const lines = output.split("\n").map((l: string) => l.trim()).filter((l: string) => l.length > 0);
         let parsed: any = null;
@@ -5667,36 +5670,11 @@ app.post("/api/mt5/trade", async (req, res) => {
 
   // async exec (not execSync) so a close never blocks Node's event loop — a blocking
   // close would stall ticks/scan/summary for up to 10s while a position is closed.
-  app.post("/api/mt5/close", (req, res) => {
-    const { ticket } = req.body;
-    if (!ticket) return res.status(400).json({ success: false, error: "Ticket required" });
+  app.post("/api/mt5/close", (req, res) =>
+    sendPositionCommand(res, "Failed to close position on MT5.", () => ["close", parseTicket(req.body?.ticket)])
+  );
 
-    const pythonCmd = "python mt5_connector.py close " + ticket;
-    exec(pythonCmd, { encoding: "utf-8", timeout: 10000 }, (err, stdout) => {
-      if (err) return res.status(500).json({ success: false, error: "Failed to close position on MT5." });
-      try {
-        return res.json(JSON.parse((stdout || "").trim()));
-      } catch {
-        return res.status(500).json({ success: false, error: "Failed to close position on MT5." });
-      }
-    });
-  });
-
-  // async exec (not execSync) — see /api/mt5/close for why blocking is unacceptable here.
-  app.post("/api/mt5/modify", (req, res) => {
-    const { ticket, sl, tp } = req.body;
-    if (!ticket) return res.status(400).json({ success: false, error: "Ticket required" });
-
-    const pythonCmd = "python mt5_connector.py modify " + ticket + " " + (sl || 0) + " " + (tp || 0);
-    exec(pythonCmd, { encoding: "utf-8", timeout: 10000 }, (err, stdout) => {
-      if (err) return res.status(500).json({ success: false, error: "Failed to modify position on MT5." });
-      try {
-        return res.json(JSON.parse((stdout || "").trim()));
-      } catch {
-        return res.status(500).json({ success: false, error: "Failed to modify position on MT5." });
-      }
-    });
-  });
+  app.post("/api/mt5/modify", modifyPosition);
 
     // GET route for MT5 Device Terminal Auto-Detection & Account Hardware Info
   app.get("/api/mt5/device-detect", async (req, res) => {
@@ -5814,7 +5792,7 @@ app.post("/api/mt5/trade", async (req, res) => {
         
         // Try to fetch from MT5 scanner with timeout
         try {
-          const { stdout } = await execAsync("python mt5_scanner.py candles " + (symbol || "EURUSDm"), { timeout: 10000 });
+          const { stdout } = await runPython(["mt5_scanner.py", "candles", parseSymbol(symbol || "EURUSDm")], { timeout: 10000 });
           const candleData = JSON.parse(stdout);
           if (candleData.success && Array.isArray(candleData.candles)) {
             processedCandles = candleData.candles;
@@ -6130,8 +6108,7 @@ Return strictly JSON matching the schema.`;
   async function fetchCandleSeries(symbol: string, count = 240): Promise<any[]> {
     if (!/^[A-Za-z0-9._#-]{3,20}$/.test(symbol)) return [];
     try {
-      const { stdout, stderr } = await execAsync(`python mt5_connector.py candles ${symbol} M1 ${count}`, {
-        encoding: "utf-8",
+      const { stdout, stderr } = await runPython(["mt5_connector.py", "candles", symbol, "M1", String(count)], {
         maxBuffer: 1024 * 1024 * 6,
         timeout: 20000
       });
@@ -7158,7 +7135,12 @@ Respond in JSON format with:
   // Vite middleware setup
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        // By default the live-reload socket listens on every network interface,
+        // even with hmr off, so it is either tied to this PC or not started.
+        ...(process.env.DISABLE_HMR === "true" ? { hmr: false, ws: false as const } : { hmr: { host: "127.0.0.1" } }),
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -7186,10 +7168,13 @@ Respond in JSON format with:
     }
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log("Server running on port " + PORT);
+  app.listen(access.port, access.host, () => {
+    console.log(`Server running on ${displayUrl(access)} (${access.password ? "password required" : "this PC only"})`);
     console.log("[Telegram] Integrated and ready.");
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error("[STARTUP FAILED]", err.message || err);
+  process.exit(1);
+});

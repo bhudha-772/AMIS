@@ -95,7 +95,7 @@ curl -X POST http://localhost:3000/api/mt5/trade \
 
   -d '{
 
-    "action": "ORDER_TYPE_BUY",
+    "action": "BUY",
 
     "symbol": "EURUSDm",
 
