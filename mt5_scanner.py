@@ -426,6 +426,63 @@ def analyze_trend_structure(candles):
         "band": round(band, 5)
     }
 
+def _clamp(value, low=-1.0, high=1.0):
+    return max(low, min(high, value))
+
+def _direction_points(data):
+    """How hard one timeframe leans: up to +35 when rising, down to -35 when falling."""
+    ind, tr = data["indicators"], data["trend"]
+    points = 0.0
+    # MACD (10), against price so gold, oil and FX share a scale: 0.2% of price = full weight
+    price = abs(ind.get("current_price") or 0)
+    if price:
+        points += 10 * _clamp(ind.get("macd_histogram", 0) / (price * 0.002))
+    # Trend (15), by how far the MA gap has moved beyond the market's own noise band
+    band = tr.get("band", 0)
+    if band:
+        points += 15 * _clamp(tr.get("gap", 0) / (band * 3))
+    # Momentum (10)
+    points += 10 * _clamp(tr.get("momentum", 0) / 5)
+    return points
+
+def score_timeframes(timeframes):
+    """Returns (average score 0-100, "BUY" | "SELL" | "NEUTRAL", score of each timeframe).
+
+    The score is the STRENGTH of the setup, not its direction: a fall scores the same as
+    its mirror-image rise. The auto-trader only looks at the top of this ranking, so any
+    extra points for one side would hide the other side from it.
+
+    Every term is continuous and tapers to zero at its threshold, so the score follows
+    the price instead of jumping between a few fixed values.
+    """
+    if not timeframes:
+        return 50, "NEUTRAL", []
+    points = [_direction_points(data) for data in timeframes]
+    total = sum(points)
+    side = -1 if total < 0 else 1
+
+    scores = []
+    for data, lean in zip(timeframes, points):
+        ind = data["indicators"]
+        # Timeframes that lean against the overall direction lower the score.
+        score = 50 + side * lean
+        # RSI, read from the side of the move: +15 pulled back, +10 stretched
+        rsi = ind.get("rsi", 50)
+        if side < 0:
+            rsi = 100 - rsi
+        if rsi < 30:
+            score += 15 * ((30 - rsi) / 30)
+        elif rsi > 70:
+            score += 10 * ((rsi - 70) / 30)
+        score += min(ind.get("volatility", 0) * 2, 5)
+        scores.append(round(_clamp(score, 0, 100), 3))
+
+    average = sum(scores) / len(scores)
+    bias = "NEUTRAL"
+    if average > 60 and total:
+        bias = "BUY" if side > 0 else "SELL"
+    return average, bias, scores
+
 def scan_symbol(symbol):
     """Scan a single symbol for trading opportunities"""
     if not MT5_AVAILABLE:
@@ -474,91 +531,18 @@ def scan_symbol(symbol):
         return None
     
     # Consolidate multi-timeframe analysis
-    consolidated_score = 0
-    trend_signals = []
     timeframes_with_data = list(analysis_results.keys())
-    
-    for tf_name in timeframes_with_data:
-        data = analysis_results[tf_name]
-        
-        # Scoring based on various factors.
-        # Every term below is CONTINUOUS in its input and tapers to zero at its
-        # threshold. The previous version used hard step functions (RSI < 30 ? +15 : 0,
-        # trend BULLISH ? +15 : 0, |momentum| > 0.5 ? ...), so the score could only ever
-        # move in rigid quanta: a single timeframe flipping its trend label shifted the
-        # headline by exactly 15/5 = 3.00, and a MACD sign flip shifted it by 10/5 = 2.00.
-        # That made a live panel look like it was jumping between a couple of frozen
-        # values. Smooth terms let the score follow price tick-by-tick.
-        score = 50  # Base score
-        
-        ind = data["indicators"]
-        tr = data["trend"]
-        
-        # --- RSI term (up to +15 oversold / +10 overbought) ---
-        # Faithful to the original intent: BOTH extremes are treated as opportunity
-        # (oversold = reversion entry, overbought = trend continuation), which is why
-        # the confluence score is an "opportunity" gauge rather than a direction gauge.
-        # The taper makes the contribution approach 0 exactly at RSI 30/70, so crossing
-        # the threshold no longer causes a jump.
-        rsi = ind.get("rsi", 50)
-        if rsi < 30:
-            score += 15 * ((30 - rsi) / 30)
-        elif rsi > 70:
-            score += 10 * ((rsi - 70) / 30)
-        
-        # --- MACD term (up to +/-10), magnitude scaled ---
-        # Normalised against price so gold, oil and FX are scored on the same scale.
-        # Because the term is proportional to the histogram, a histogram drifting
-        # through zero now slides the score smoothly instead of snapping by 10 points.
-        hist = ind.get("macd_histogram", 0)
-        ref_price = ind.get("current_price") or 0
-        if ref_price:
-            macd_scale = abs(ref_price) * 0.002   # 0.2% of price == full weight
-            macd_norm = max(-1.0, min(1.0, hist / macd_scale))
-            score += 10 * macd_norm
-        
-        # --- Trend term (up to +15 bullish / -10 bearish), lean scaled ---
-        # Scaled by how far the MA gap has travelled beyond the market's own noise
-        # band (`band`), so a barely-trending market contributes almost nothing even
-        # though its label already reads BULLISH.
-        gap = tr.get("gap", 0)
-        band = tr.get("band", 0)
-        if band:
-            lean = max(-1.0, min(1.0, gap / (band * 3)))
-            score += (15 * lean) if lean > 0 else (10 * lean)
-        
-        # --- Momentum term (up to +10 / -5), continuous from zero ---
-        momentum = tr.get("momentum", 0)
-        mom_norm = max(-1.0, min(1.0, abs(momentum) / 5))
-        score += (10 * mom_norm) * (1 if momentum > 0 else -0.5)
-        
-        # --- Volatility term (up to +5), already continuous ---
-        vol = ind.get("volatility", 0)
-        score += min(vol * 2, 5)
-        
-        # Momentum is rounded to 2dp upstream; surface more precision so the headline
-        # score can express sub-0.1 movement instead of appearing to hold still.
-        score = max(0, min(100, score))
-        score = round(score, 3)
-        
-        consolidated_score += score
+    avg_score, overall_bias, tf_scores = score_timeframes(list(analysis_results.values()))
+    trend_signals = []
+    for tf_name, tf_score in zip(timeframes_with_data, tf_scores):
+        ind = analysis_results[tf_name]["indicators"]
         macd_hist_tf = ind.get("macd_histogram", 0)
         trend_signals.append(
-            f"{tf_name}: {tr['trend']} ({round(score, 2)}) | "
+            f"{tf_name}: {analysis_results[tf_name]['trend']['trend']} ({round(tf_score, 2)}) | "
             f"RSI {round(ind.get('rsi', 50), 1)} | "
             f"ADX {round(ind.get('adx', 0), 1)} | "
             f"MACD {'+' if macd_hist_tf > 0 else '-' if macd_hist_tf < 0 else '0'}"
         )
-    
-    avg_score = consolidated_score / len(timeframes_with_data) if timeframes_with_data else 50
-    
-    # Determine overall bias
-    if avg_score > 60:
-        overall_bias = "BUY"
-    elif avg_score < 40:
-        overall_bias = "SELL"
-    else:
-        overall_bias = "NEUTRAL"
     
     return {
         "symbol": symbol,

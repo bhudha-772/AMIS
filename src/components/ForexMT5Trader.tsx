@@ -1493,7 +1493,7 @@ export function ForexMT5Trader() {
     lessons: MT5Lesson[],
     h1Candles: Candle[] = [],
     h4Candles: Candle[] = [],
-    marketRanking: { symbol: string; score: number }[] = []
+    marketRanking: { symbol: string; score: number; bias: string }[] = []
   ): Promise<{
     signal: "BUY" | "SELL" | "NEUTRAL";
     confidence: number;
@@ -1538,9 +1538,9 @@ export function ForexMT5Trader() {
       if (Array.isArray(marketRanking) && marketRanking.length > 1) {
         const ranked = marketRanking
           .slice(0, 8)
-          .map((r, i) => `${i + 1}.${r.symbol} ${Number(r.score).toFixed(1)}`)
+          .map((r, i) => `${i + 1}.${r.symbol} ${Number(r.score).toFixed(1)} ${r.bias}`)
           .join(" | ");
-        mtfSummary += ` | Scanned ${marketRanking.length} markets; this is the TOP-ranked: ${ranked}`;
+        mtfSummary += ` | Scanned ${marketRanking.length} markets; this is the TOP-ranked (score = strength in either direction): ${ranked}`;
       }
 
       // Timeout must cover the server's WORST case: 2 Moonshot attempts x 55s cap
@@ -2101,7 +2101,7 @@ export function ForexMT5Trader() {
         accumulatedLessons,
         h1TargetCandles,
         h4TargetCandles,
-        matrixSnapshot.map((r: any) => ({ symbol: r.symbol, score: r.score }))
+        matrixSnapshot.map((r: any) => ({ symbol: r.symbol, score: r.score, bias: r.bias }))
       );
 
       // STEP 5: Blend — CALIBRATED: when the server has fitted per-engine Platt
