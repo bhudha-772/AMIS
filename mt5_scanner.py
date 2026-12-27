@@ -573,11 +573,9 @@ def scan_all_markets(exclude_symbols=""):
     """Scan all major markets and rank them"""
     if not MT5_AVAILABLE:
         return {
-            "success": True,
-            "markets": [],
-            "best": None,
-            "timestamp": time.time(),
-            "analysis_summary": "MT5 not available - using demo data"
+            "success": False,
+            "error": "The MetaTrader5 Python package is not installed, so no market can be scanned",
+            "timestamp": time.time()
         }
     
     # Major forex pairs typically available on Exness MT5

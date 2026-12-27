@@ -224,6 +224,8 @@ export interface TradeOrder {
   tp: number;
   sl: number;
   comment: string;
+  /** Refuse the order unless MT5 is on a demo account at the moment it is sent. */
+  demoOnly: boolean;
 }
 
 export function parseTradeOrder(body: any): TradeOrder {
@@ -241,5 +243,6 @@ export function parseTradeOrder(body: any): TradeOrder {
     tp: parsePriceLevel(b.tp ?? 0, "tp"),
     sl: parsePriceLevel(b.sl ?? 0, "sl"),
     comment: String(b.comment || "AI Generated").replace(/[^\x20-\x7E]/g, "").slice(0, 64),
+    demoOnly: b.demoOnly === true,
   };
 }

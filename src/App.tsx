@@ -322,8 +322,6 @@ function DashboardContent() {
               <span className="w-1.5 h-1.5 rounded-full bg-[#0ecb81]" />
               <span>Real-time Streams</span>
             </span>
-            <span className="text-gray-700">•</span>
-            <span>Paper Trading: <b>Enabled (No Risk)</b></span>
           </div>
 
           <div className="flex items-center space-x-2">

@@ -51,7 +51,8 @@ import {
   minutesToHighImpactNews,
 } from "../utils/metaFeatures";
 import { calculateADX } from "../utils/technicalIndicators";
-import { ReversalExitWatcher, type TrendScan } from "../utils/reversalExit";
+import { ReversalExitWatcher, MAX_SCAN_AGE_MS } from "../utils/reversalExit";
+import { isSetupAllowed, type Mt5AccountType } from "../utils/setupGate";
 import {
   TrendingUp,
   TrendingDown,
@@ -325,6 +326,12 @@ const INITIAL_CALENDAR_NEWS: NewsEvent[] = [
 // ============================================================
 const AI_AUTO_TRADE_MIN_CONFIDENCE = 75;
 
+const ACCOUNT_BADGE: Record<Mt5AccountType, { label: string; tip: string; className: string }> = {
+  demo: { label: "DEMO", tip: "Demo money: the AI trader's signal-quality checks only advise.", className: "text-[#58a6ff] border-[#58a6ff]/50" },
+  real: { label: "REAL MONEY", tip: "Real money: the AI trader's signal-quality checks block trades.", className: "bg-[#da3633] text-white border-[#f85149]" },
+  unknown: { label: "DEMO OR REAL?", tip: "MT5 has not said which kind of account this is, so AMIS is as careful as with real money.", className: "text-[#e3b341] border-[#e3b341]/50" },
+};
+
 /**
  * Kimi VERIFIED SETUP GATE (replaces the old "must be >= 75% confidence" rule).
  *
@@ -536,6 +543,10 @@ export function ForexMT5Trader() {
   const [isConnected, setIsConnected] = useState<boolean>(false);
   const isConnectedRef = useRef(isConnected);
   useEffect(() => { isConnectedRef.current = isConnected; }, [isConnected]);
+  // Read from MT5 with every account poll.
+  const [accountType, setAccountType] = useState<Mt5AccountType>("unknown");
+  const accountTypeRef = useRef(accountType);
+  useEffect(() => { accountTypeRef.current = accountType; }, [accountType]);
   const [showConnectModal, setShowConnectModal] = useState<boolean>(false);
   const [isConnecting, setIsConnecting] = useState<boolean>(false);
 
@@ -840,10 +851,11 @@ export function ForexMT5Trader() {
   //   - scanInFlightRef : stops overlapping scans from stacking up.
   const userPickedRef = useRef<boolean>(false);
   const matrixRef = useRef<typeof marketMatrix>([]);
-  // The last scan that really came from MT5. When the scanner fails, the server
-  // answers with random demo rows instead, and those must never close a real trade.
-  const realScanRef = useRef<TrendScan>({ scannedAt: 0, rows: [] });
+  // When the rows in matrixRef were scanned. They stay on screen while scans fail, but
+  // nothing may trade on them once they are older than MAX_SCAN_AGE_MS.
+  const matrixScannedAtRef = useRef<number>(0);
   const [reversalWatcher] = useState(() => new ReversalExitWatcher());
+  const breakevenTriedAtRef = useRef(new Map<number, number>()); // ticket -> time of the last try
   const scanInFlightRef = useRef<boolean>(false);
   // Timestamp of the current in-flight scan. Used by the watchdog below to recover
   // from a promise that somehow never settled (network stack wedge, tab suspend…).
@@ -886,8 +898,8 @@ export function ForexMT5Trader() {
     setIsScanningMatrix(true);
     try {
       const res = await fetchWithTimeout("/api/mt5/scan", 60000);
-      if (!res.ok) throw new Error(`scan endpoint returned HTTP ${res.status}`);
       const data = await res.json();
+      if (!data.success) throw new Error(data.error || `scan endpoint returned HTTP ${res.status}`);
       // The server bridges mt5_scanner.py's `markets[]` into a flat `rankings[]`.
       // Accept either key so the matrix can never end up silently empty.
       const rows: any[] = Array.isArray(data.rankings) && data.rankings.length > 0
@@ -912,7 +924,7 @@ export function ForexMT5Trader() {
       });
 
       matrixRef.current = sortedRankings;
-      if (!data.demo_mode) realScanRef.current = { scannedAt: Date.now(), rows: sortedRankings };
+      matrixScannedAtRef.current = Date.now();
       setMatrixDelta(nextDelta);
       setMarketMatrix(sortedRankings);
       setLastMatrixTs(Date.now());
@@ -1063,21 +1075,39 @@ export function ForexMT5Trader() {
 
   // LOAD PERSISTENT ACCOUNT CONFIG & AUTO-CONNECT ON MOUNT + PERIODIC REAL POSITION SYNC
   useEffect(() => {
+    /** Resolves only when MT5 has confirmed the change; otherwise throws MT5's reason. */
+    const changePosition = async (url: string, change: { ticket: number; sl?: number; tp?: number }) => {
+      const res = await fetchWithTimeout(url, 20000, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(change)
+      });
+      const data = await res.json();
+      if (!data.success) throw new Error(data.error || `HTTP ${res.status}`);
+    };
+
     const closeOnReversal = async (pos: ForexPosition) => {
       const label = `Position #${pos.ticket} (${pos.symbol}, +$${pos.profit.toFixed(2)})`;
       try {
-        const res = await fetchWithTimeout("/api/mt5/close", 20000, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ticket: pos.ticket })
-        });
-        const data = await res.json();
-        if (!data.success) throw new Error(data.error || `HTTP ${res.status}`);
+        await changePosition("/api/mt5/close", { ticket: pos.ticket });
         setPositions(prev => prev.filter(p => p.ticket !== pos.ticket));
         addLog(`[REVERSAL EARLY EXIT] Closed ${label}: the trend turned against it.`);
       } catch (err: any) {
         reversalWatcher.closeFailed(pos.ticket, Date.now());
         addLog(`[REVERSAL EARLY EXIT] Close NOT confirmed for ${label}: ${err?.message || err}. Will retry in a minute.`);
+      }
+    };
+
+    const lockBreakeven = async (pos: ForexPosition) => {
+      const sym = symbolsRef.current.find(s => s.symbol === pos.symbol);
+      const onePip = (pos.type === "BUY" ? 1 : -1) * (sym?.pipSize || 0.0001);
+      const sl = Number((pos.openPrice + onePip).toFixed(sym?.digits || 5));
+      const label = `Position #${pos.ticket} (${pos.symbol})`;
+      try {
+        await changePosition("/api/mt5/modify-position", { ticket: pos.ticket, sl, tp: pos.tp });
+        addLog(`[BREAKEVEN LOCK] MT5 moved the stop-loss of ${label} to breakeven (${sl}): profit locked.`);
+      } catch (err: any) {
+        addLog(`[BREAKEVEN LOCK] Stop-loss NOT moved for ${label}: ${err?.message || err}. Will retry in a minute.`);
       }
     };
 
@@ -1093,6 +1123,7 @@ export function ForexMT5Trader() {
             const a = data.account;
             setAccountLogin(a.login || 0);
             setAccountServer(a.server || "Unknown");
+            setAccountType(a.accountType || "unknown");
             setAccountCurrency(a.currency || "USD");
             setLeverage(a.leverage || "1:100");
             setBalance(a.balance || 0);
@@ -1113,32 +1144,20 @@ export function ForexMT5Trader() {
             // Reversal Early Exit. This effect runs once, so everything that changes
             // is read from refs: plain state here would stay at its first-render value.
             const exits: ForexPosition[] = isAiAutoTraderActiveRef.current
-              ? reversalWatcher.takeExits(posData.positions as ForexPosition[], realScanRef.current, Date.now())
+              ? reversalWatcher.takeExits(posData.positions as ForexPosition[], { scannedAt: matrixScannedAtRef.current, rows: matrixRef.current }, Date.now())
               : [];
             exits.forEach(pos => void closeOnReversal(pos));
 
-            for (const pos of posData.positions) {
+            for (const pos of posData.positions as ForexPosition[]) {
               if (exits.includes(pos)) continue; // already being closed
 
-              // Trailing Breakeven Circuit Breaker: Auto-lock SL to entry + 1 pip when profit >= +$5.00
-              if (pos.profit >= 5.0 && pos.ticket) {
-                const symObj = symbols.find(s => s.symbol === pos.symbol);
-                const pipSize = symObj?.pipSize || 0.0001;
-                const digits = symObj?.digits || 5;
-                const dir = pos.type === "BUY" ? 1 : -1;
-                const breakevenSL = Number((pos.openPrice + (dir * pipSize)).toFixed(digits));
-
-                // If SL is not already locked to breakeven
-                if ((pos.type === "BUY" && (pos.sl < pos.openPrice)) || (pos.type === "SELL" && (pos.sl === 0 || pos.sl > pos.openPrice))) {
-                  fetch("/api/mt5/modify-position", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ ticket: pos.ticket, sl: breakevenSL, tp: pos.tp })
-                  }).catch(() => { });
-
-                  addLog(`[BREAKEVEN LOCK] Auto-moved SL to Breakeven (${breakevenSL}) for Position #${pos.ticket} (${pos.symbol}) — Profit Locked!`);
-                }
-              }
+              // Trailing Breakeven Circuit Breaker: lock SL at entry + 1 pip once profit is +$5.00
+              const unlocked = pos.type === "BUY" ? pos.sl < pos.openPrice : pos.sl === 0 || pos.sl > pos.openPrice;
+              if (!(pos.profit >= 5.0) || !pos.ticket || !unlocked) continue;
+              // One try a minute, so a refused or unanswered change is not re-sent on every poll.
+              if (Date.now() - (breakevenTriedAtRef.current.get(pos.ticket) ?? 0) < 60_000) continue;
+              breakevenTriedAtRef.current.set(pos.ticket, Date.now());
+              void lockBreakeven(pos);
             }
           }
         }
@@ -1174,6 +1193,7 @@ export function ForexMT5Trader() {
             if (data.account) {
               setAccountLogin(data.account.login);
               setAccountServer(data.account.server);
+              setAccountType(data.account.accountType || "unknown");
               setAccountCurrency(data.account.currency);
               setLeverage(data.account.leverage);
               setBalance(data.account.balance);
@@ -1873,7 +1893,8 @@ export function ForexMT5Trader() {
       // to slow down or fail, and making the 2D scanner appear frozen the
       // moment the AI Trader was turned on. Reading from the ref eliminates
       // the duplicate call entirely.
-      const matrixSnapshot = matrixRef.current.length > 0 ? matrixRef.current : [];
+      const scanIsFresh = Date.now() - matrixScannedAtRef.current <= MAX_SCAN_AGE_MS;
+      const matrixSnapshot = scanIsFresh ? matrixRef.current : [];
 
       // ── CANDIDATE QUEUE (fall-through) ───────────────────────────────────
       // The scanner ranks EVERY market, but the deep AI pass used to run on the
@@ -1884,7 +1905,7 @@ export function ForexMT5Trader() {
       const excluded = new Set(excludeSymbolsList.map(s => s.trim()).filter(Boolean));
       const rankedPool: any[] = matrixSnapshot.length > 0
         ? matrixSnapshot
-        : [{ symbol: selectedSymbolCode, score: 75, bias: "NEUTRAL", timeframes: {} }];
+        : [{ symbol: selectedSymbolCode }];
       const eligiblePool = rankedPool.filter((r: any) => r && r.symbol && !excluded.has(r.symbol));
       const candidateQueue = (eligiblePool.length > 0 ? eligiblePool : [rankedPool[0]])
         .filter(Boolean)
@@ -1893,7 +1914,7 @@ export function ForexMT5Trader() {
       if (matrixSnapshot.length > 0) {
         addLog(`[AMIS SCANNER] Scanned ${matrixSnapshot.length} markets — evaluating up to ${candidateQueue.length} candidate${candidateQueue.length === 1 ? "" : "s"} this cycle.${excludeSymbolsList.length > 0 ? ` Excluded: ${excludeSymbolsList.join(", ")}.` : ""}`);
       } else {
-        addLog(`[AMIS SCANNER] Matrix scan not yet available (MT5 may be offline). Using current chart symbol: ${selectedSymbolCode}`);
+        addLog(`[AMIS SCANNER] No market scan from the last minute (MT5 may be offline or busy). Using only the market on the chart: ${selectedSymbolCode}`);
       }
 
       let tradedThisCycle = false;
@@ -1904,14 +1925,16 @@ export function ForexMT5Trader() {
       const candidate = candidateQueue[ci];
       const isLastCandidate = ci === candidateQueue.length - 1;
       const targetSymCode = candidate.symbol;
-      const scanScore = candidate.score || 75;
+      const scanScore: number | null = candidate.score ?? null; // null = not scanned
       setSelectedSymbolCode(targetSymCode);
-      addLog(`[AMIS SCANNER] Candidate ${ci + 1}/${candidateQueue.length}: ${targetSymCode} (MTF Score: ${scanScore}/100, Bias: ${candidate.bias})`);
+      addLog(`[AMIS SCANNER] Candidate ${ci + 1}/${candidateQueue.length}: ${targetSymCode} (${scanScore === null ? "not scanned" : `MTF Score: ${scanScore}/100, Bias: ${candidate.bias}`})`);
       setProTraderThoughts(prev => [{
         id: `thought-scan-${Date.now()}`,
         timestamp: new Date().toLocaleTimeString(),
         stage: "2D MTF MATRIX SCANNER",
-        thought: `Live matrix (${matrixSnapshot.length} markets, last refreshed ${Math.round((Date.now() - lastMatrixTs) / 1000)}s ago). Evaluating candidate ${ci + 1}/${candidateQueue.length}: ${targetSymCode} (${scanScore}% MTF Confluence). [M5: ${candidate.timeframes?.M5 || "—"} | M15: ${candidate.timeframes?.M15 || "—"} | H1: ${candidate.timeframes?.H1 || "—"} | H4: ${candidate.timeframes?.H4 || "—"}]`,
+        thought: scanScore === null
+          ? `No market scan from the last minute. Evaluating only ${targetSymCode}, the market on the chart.`
+          : `Live matrix (${matrixSnapshot.length} markets, last refreshed ${Math.round((Date.now() - lastMatrixTs) / 1000)}s ago). Evaluating candidate ${ci + 1}/${candidateQueue.length}: ${targetSymCode} (${scanScore}% MTF Confluence). [M5: ${candidate.timeframes?.M5 || "—"} | M15: ${candidate.timeframes?.M15 || "—"} | H1: ${candidate.timeframes?.H1 || "—"} | H4: ${candidate.timeframes?.H4 || "—"}]`,
         type: "scan"
       }, ...prev].slice(0, 30));
 
@@ -2097,7 +2120,7 @@ export function ForexMT5Trader() {
       const calibratedJysr = jysrSignal && calibJysr ? applyPlatt(calibJysr, jysrSignal.confidence) : null;
 
       let finalSignal: "BUY" | "SELL" | "HOLD" = "HOLD";
-      let finalConf = scanScore;
+      let finalConf: number;
 
       if (aiSignal && (!jysrSignal || (calibratedAi ?? aiSignal.confidence / 100) >= (calibratedJysr ?? jysrSignal.confidence / 100))) {
         finalSignal = aiSignal.signal as "BUY" | "SELL";
@@ -2113,7 +2136,7 @@ export function ForexMT5Trader() {
         }
       } else {
         finalSignal = "HOLD";
-        finalConf = Math.min(84, Math.max(55, scanScore));
+        finalConf = Math.min(84, Math.max(55, scanScore ?? 0));
       }
 
       // === DIAGNOSTIC: HOLD root-cause telemetry (additive only — no trading-logic
@@ -2309,47 +2332,34 @@ export function ForexMT5Trader() {
       const jysrDrivesSignal =
         finalSignal !== "HOLD" &&
         jysr.signal === finalSignal;
-      // ── DEMO/VERIFY MODE (Option A) ────────────────────────────────────
-      // The goal here is to PROVE the bot trades end-to-end on demo money.
-      // Every SIGNAL-QUALITY gate (learned meta-label, liquidity-raid veto,
-      // counter-trend) is currently firing on ~100% of setups (the ledger win
-      // rate is 5.4%, so the learned model vetoes everything; the raid detector
-      // and trend gate flag nearly every bar). A gate that fires 100% of the
-      // time is a kill-switch, not a filter — so in DEMO mode they are ADVISORY:
-      // still computed, logged and written to the ledger (you can SEE what each
-      // thinks), but they no longer hard-block. That lets directional setups
-      // reach the broker.
+      // ── DEMO OR REAL ACCOUNT ───────────────────────────────────────────
+      // On demo money the goal is to PROVE the bot trades end to end, so there the
+      // SIGNAL-QUALITY gates (learned meta-label, liquidity-raid veto, counter-trend)
+      // are ADVISORY: still computed, logged and written to the ledger. They flag
+      // nearly every setup (ledger win rate 5.4%), so blocking on them would stop
+      // demo trading altogether. On any other account they are hard blocks.
       //
-      // What STAYS hard even in demo mode = MECHANICAL account protection, which
-      // is valid regardless of strategy quality:
+      // What STAYS hard on every account = MECHANICAL account protection:
       //   • news blackout, live-spread cap, ATR band, min-SL-vs-spread
       //   • dynamic position limit, 3-min cooldown, daily-loss kill switch
       //   • currency-correlation / USD-leg exposure cap
-      // (all applied downstream via riskBlockReason — untouched by this flag).
+      // (all applied downstream via riskBlockReason).
       //
-      // Set DEMO_VERIFY_MODE = false to restore every signal-quality gate as a
-      // hard authority (Option B / live): JYSR/fallback setups then trade ONLY
-      // when trend-aligned, NOT into a raid, AND the learned gate clears
-      // break-even+margin.
-      const DEMO_VERIFY_MODE = true;
-      const JYSR_COLD_START_MIN_CONF = 65;
-      const jysrMetaLabelAuthorized =
-        jysrDrivesSignal &&
-        (DEMO_VERIFY_MODE || calibration?.gate == null
-          ? true // demo: JYSR drives it → authorised (raid/counter-trend advisory below)
-          : jysr.confidence >= JYSR_COLD_START_MIN_CONF);
-
-      // In demo mode the signal-quality vetoes are advisory; in live mode they
-      // are hard blocks again.
-      const effectiveCounterTrend = DEMO_VERIFY_MODE ? false : counterTrend;
-      const effectiveRaidVeto = DEMO_VERIFY_MODE ? false : raidVeto;
-      const effectiveMetaLabelBlocked = DEMO_VERIFY_MODE ? false : metaLabelBlocked;
-
-      const setupGatePasses =
-        finalSignal !== "HOLD" &&
-        (setupVerified || fallbackMetaLabelAuthorized || jysrMetaLabelAuthorized) &&
-        !effectiveCounterTrend && !effectiveRaidVeto && !effectiveMetaLabelBlocked;
-      const tradeGatePasses = isAiAutoTraderActive && setupGatePasses;
+      // Both values come from refs: a cycle runs for minutes, and meanwhile MT5 can be
+      // switched to another account or AI TRADER turned off.
+      const account = accountTypeRef.current;
+      const autoTraderOn = isAiAutoTraderActiveRef.current;
+      const setupGatePasses = finalSignal !== "HOLD" && isSetupAllowed(account, {
+        verified: setupVerified,
+        isFallbackVerdict,
+        jysrAgrees: jysrDrivesSignal,
+        jysrConfidence: jysr.confidence,
+        gateApproved: metaLabelApproved,
+        gateBlocked: metaLabelBlocked,
+        counterTrend,
+        intoRaid: raidVeto,
+      });
+      const tradeGatePasses = autoTraderOn && setupGatePasses;
 
       // === DECISIVE CONSOLE DIAGNOSTIC (temporary) ===
       // Prints the FULL gate state for every directional candidate so the exact
@@ -2357,9 +2367,9 @@ export function ForexMT5Trader() {
       if (finalSignal !== "HOLD") {
         console.warn(
           `[GATE] ${activeSymbolObj.symbol} final=${finalSignal} ` +
-            `TRADE=${tradeGatePasses} auto=${isAiAutoTraderActive} ` +
+            `TRADE=${tradeGatePasses} auto=${autoTraderOn} account=${account} ` +
             `|| verified=${setupVerified} fbAuth=${fallbackMetaLabelAuthorized} ` +
-            `jysrDrives=${jysrDrivesSignal} jysrAuth=${jysrMetaLabelAuthorized} ` +
+            `jysrDrives=${jysrDrivesSignal} ` +
             `|| counter=${counterTrend} raid=${raidVeto} metaBlocked=${metaLabelBlocked} ` +
             `|| metaApproved=${metaLabelApproved} jysrConf=${jysr.confidence} ` +
             `gate=${calibration?.gate != null ? "FITTED" : "COLD-START"} ` +
@@ -2399,7 +2409,7 @@ export function ForexMT5Trader() {
         evPips: Number(expectedValuePips.toFixed(1)),
         minEvPips: Number(minRequiredEvPips.toFixed(1)),
         evPass: isExpectedValuePositive,
-        aiTraderOn: isAiAutoTraderActive,
+        aiTraderOn: autoTraderOn,
         tradeGatePasses,
         session: sessionShortLabel(sessionState),
         sessionScalpAuthorized,
@@ -2426,7 +2436,7 @@ export function ForexMT5Trader() {
         lastSkipReason: tradeGatePasses ? "trade gate PASSED" : skipReason
       }));
 
-      const markdown = `### 🧠 AMIS-FX Intelligence Report — ${activeSymbolObj.symbol}\n\n**Market Selection:** Scanned MT5 pairs → Selected **${activeSymbolObj.symbol}** (${activeSymbolObj.name}) as optimal asset.\n\n**AMIS Co-Processor [${amisSnapshot?.dominantRegime || amisRegime || "Analyzing..."}]:**\n• Session: ${amisSnapshot?.session || "—"} | RSI(14): ${amisSnapshot?.rsi14?.toFixed(1) || "—"} | ATR: ${amisSnapshot?.atrPips || "—"} pips\n• Volatility: ${amisSnapshot?.volatilityState || "—"} | Structure: ${amisSnapshot?.breakOfStructure ? "Break of Structure ⚡" : "Intact"} | Pattern: ${amisSnapshot?.candlePattern || "None"}\n• Intelligence Certainty: ${amisSnapshot?.intelligenceCertainty || "—"}% | ${amisSnapshot?.stopHuntDetected ? "⚠️ Stop Hunt Detected" : "No Stop Hunt"}\n\n**AMIS-FX Signal:**\n${kimiResult ? kimiResult.analysis : jysr.description}\n\n**Risk & Money Management (Account Balance $${balance.toLocaleString()}):**\n• Recommended Position: **${lotResult} Lots** (${riskPercent}% risk = $${dynamicLotCalc.riskAmount.toFixed(2)})\n• Entry: ${entry.toFixed(activeSymbolObj.digits)} | SL: ${slPrice.toFixed(activeSymbolObj.digits)} (${slPips}p) | TP: ${tpPrice.toFixed(activeSymbolObj.digits)} (${tpPips}p) | R:R = 1:${(tpPips / slPips).toFixed(2)}`;
+      const markdown = `### 🧠 AMIS-FX Intelligence Report — ${activeSymbolObj.symbol}\n\n**Market Selection:** ${scanScore === null ? "No recent market scan, so only the market on the chart was checked:" : "Scanned MT5 pairs → Selected"} **${activeSymbolObj.symbol}** (${activeSymbolObj.name})${scanScore === null ? "" : " as optimal asset"}.\n\n**AMIS Co-Processor [${amisSnapshot?.dominantRegime || amisRegime || "Analyzing..."}]:**\n• Session: ${amisSnapshot?.session || "—"} | RSI(14): ${amisSnapshot?.rsi14?.toFixed(1) || "—"} | ATR: ${amisSnapshot?.atrPips || "—"} pips\n• Volatility: ${amisSnapshot?.volatilityState || "—"} | Structure: ${amisSnapshot?.breakOfStructure ? "Break of Structure ⚡" : "Intact"} | Pattern: ${amisSnapshot?.candlePattern || "None"}\n• Intelligence Certainty: ${amisSnapshot?.intelligenceCertainty || "—"}% | ${amisSnapshot?.stopHuntDetected ? "⚠️ Stop Hunt Detected" : "No Stop Hunt"}\n\n**AMIS-FX Signal:**\n${kimiResult ? kimiResult.analysis : jysr.description}\n\n**Risk & Money Management (Account Balance $${balance.toLocaleString()}):**\n• Recommended Position: **${lotResult} Lots** (${riskPercent}% risk = $${dynamicLotCalc.riskAmount.toFixed(2)})\n• Entry: ${entry.toFixed(activeSymbolObj.digits)} | SL: ${slPrice.toFixed(activeSymbolObj.digits)} (${slPips}p) | TP: ${tpPrice.toFixed(activeSymbolObj.digits)} (${tpPips}p) | R:R = 1:${(tpPips / slPips).toFixed(2)}`;
 
       setAiPrediction({
         symbol: activeSymbolObj.symbol,
@@ -2470,7 +2480,7 @@ export function ForexMT5Trader() {
         // Only surface a "not verified" notification once, for the LAST
         // candidate — otherwise a 3-candidate cycle spams three popups and the
         // user is told nothing was tradeable before the queue has even finished.
-        if (isAiAutoTraderActive && isLastCandidate) {
+        if (autoTraderOn && isLastCandidate) {
           setAiNotification({
             id: `notif-safety-${Date.now()}`,
             title: `⏸️ Setup Not Verified: ${activeSymbolObj.symbol}`,
@@ -2705,7 +2715,8 @@ export function ForexMT5Trader() {
               action: finalSignal,
               volume: lotResult,
               sl: slPrice,
-              tp: tpPrice
+              tp: tpPrice,
+              demoOnly: account === "demo" // cleared by the easier demo rules
             })
           });
 
@@ -2793,7 +2804,7 @@ export function ForexMT5Trader() {
             ? ""
             : riskBlockReason
               ? riskBlockReason
-              : !isAiAutoTraderActive
+              : !autoTraderOn
               ? "AI Auto Trader is switched off."
               : setupGatePasses
                 ? "Gate passed but the order was not accepted by MT5 (see [AI AUTO-TRADER] log)."
@@ -3872,6 +3883,11 @@ export function ForexMT5Trader() {
             </span>
 
             <span className="text-[#8b949e]">Acc: <b className="text-white">#{accountLogin}</b></span>
+            {isConnected && (
+              <span title={ACCOUNT_BADGE[accountType].tip} className={`px-1.5 py-0.5 rounded border font-bold whitespace-nowrap ${ACCOUNT_BADGE[accountType].className}`}>
+                {ACCOUNT_BADGE[accountType].label}
+              </span>
+            )}
             <span className="text-[#8b949e] hidden sm:inline">• {leverage}</span>
           </div>
         </div>

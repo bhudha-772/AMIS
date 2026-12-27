@@ -117,6 +117,8 @@ refuses(() => parseTradeOrder({ ...order, sl: "abc" }), "Bad stop loss is not dr
 refuses(() => parseTradeOrder({ ...order, volume: "abc" }), "Bad volume is not replaced");
 refuses(() => parseTradeOrder({ ...order, volume: 0 }), "Zero volume");
 refuses(() => parseTradeOrder(undefined), "Missing body");
+assert(parsedOrder.demoOnly === false, "An order is not demo-only unless it says so");
+assert(parseTradeOrder({ ...order, demoOnly: true }).demoOnly === true, "Demo-only order stays demo-only");
 
 console.log(`=== Server Security Tests: ${passed} passed, ${failed} failed ===`);
 process.exit(failed ? 1 : 0);

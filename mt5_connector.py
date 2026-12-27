@@ -352,7 +352,20 @@ def get_candles(symbol, timeframe, count):
             "candles": [],
             "timestamp": time.time()
         }
-def execute_trade(symbol, direction, volume, take_profit=0, stop_loss=0, comment=""):
+def _order_filling(symbol_info):
+    """The filling rule this symbol's broker accepts; any other gets the order refused.
+
+    symbol_info.filling_mode is a set of flags (1 = FOK, 2 = IOC). Those are not the
+    ORDER_FILLING_* values, where FOK is 0, so the two must not be compared directly.
+    """
+    allowed = symbol_info.filling_mode or 0
+    if allowed & 2:
+        return mt5.ORDER_FILLING_IOC
+    if allowed & 1:
+        return mt5.ORDER_FILLING_FOK
+    return mt5.ORDER_FILLING_RETURN
+
+def execute_trade(symbol, direction, volume, take_profit=0, stop_loss=0, comment="", demo_only=False):
     """Execute a trade order"""
     if not MT5_AVAILABLE:
         return {
@@ -362,6 +375,15 @@ def execute_trade(symbol, direction, volume, take_profit=0, stop_loss=0, comment
         }
     
     try:
+        # AMIS lets an order past its signal-quality checks on demo money only. MT5 may
+        # have been switched to another account since the page last looked, so look again.
+        if demo_only and mt5.account_info().trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+            return {
+                "success": False,
+                "error": "This order was only cleared for a demo account, and MT5 is not on one now",
+                "order_id": None
+            }
+
         # Validate symbol
         symbol_info = mt5.symbol_info(symbol)
         if symbol_info is None:
@@ -384,19 +406,7 @@ def execute_trade(symbol, direction, volume, take_profit=0, stop_loss=0, comment
         order_type = mt5.ORDER_TYPE_BUY if direction.upper() == "BUY" else mt5.ORDER_TYPE_SELL
         price = mt5.symbol_info_tick(symbol).ask if order_type == mt5.ORDER_TYPE_BUY else mt5.symbol_info_tick(symbol).bid
         
-        # Adapt the filling policy to what this symbol's broker actually accepts.
-        # Exness commonly refuses ORDER_FILLING_IOC on FX/Metal symbols, and a
-        # rejected filling mode makes order_send() bail out instead of returning
-        # a result object at all.
-        filling_mode = symbol_info.filling_mode
-        if filling_mode is None:
-            filling_mode = 0
-        if filling_mode & mt5.ORDER_FILLING_FOK:
-            order_filling = mt5.ORDER_FILLING_FOK
-        elif filling_mode & mt5.ORDER_FILLING_IOC:
-            order_filling = mt5.ORDER_FILLING_IOC
-        else:
-            order_filling = mt5.ORDER_FILLING_RETURN
+        order_filling = _order_filling(symbol_info)
 
         # Create order request
         request = {
@@ -439,7 +449,7 @@ def execute_trade(symbol, direction, volume, take_profit=0, stop_loss=0, comment
                 "server": getattr(acct, "server", None),
                 "volume_min": getattr(symbol_info, "volume_min", None),
                 "volume_step": getattr(symbol_info, "volume_step", None),
-                "filling_mode": filling_mode,
+                "filling_mode": symbol_info.filling_mode,
                 "order_filling_used": order_filling,
                 "price": price,
             }
@@ -542,7 +552,7 @@ def close_position(ticket):
             "magic": 234000,
             "comment": "AMIS close",
             "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
+            "type_filling": _order_filling(mt5.symbol_info(symbol)),
         }
         result = mt5.order_send(request)
         if result is None:
@@ -615,7 +625,8 @@ def main():
             take_profit = sys.argv[5]
             stop_loss = sys.argv[6]
             comment = sys.argv[7] if len(sys.argv) > 7 else ''
-            result = execute_trade(symbol, direction, volume, take_profit, stop_loss, comment)
+            demo_only = len(sys.argv) > 8 and sys.argv[8] == 'demo-only'
+            result = execute_trade(symbol, direction, volume, take_profit, stop_loss, comment, demo_only)
         elif sys.argv[1] == 'positions':
             result = get_positions()
         elif sys.argv[1] == 'close' and len(sys.argv) >= 3:

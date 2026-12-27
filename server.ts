@@ -5175,9 +5175,7 @@ JSON.stringify(chartData, null, 2) + "\n" +
   // column appeared permanently frozen at 75%.
   // ============================================================
   const normalizeMT5ScanPayload = (raw: any) => {
-    const src: any[] = Array.isArray(raw?.rankings) && raw.rankings.length > 0
-      ? raw.rankings                                   // already UI-shaped (demo path)
-      : Array.isArray(raw?.markets) ? raw.markets : []; // raw mt5_scanner.py output
+    const src: any[] = Array.isArray(raw?.markets) ? raw.markets : [];
 
     const rankings = src.map((m: any) => {
       const tfs = (m && typeof m.timeframes === "object" && m.timeframes) || {};
@@ -5186,7 +5184,6 @@ JSON.stringify(chartData, null, 2) + "\n" +
       const tfTrend = (name: string): string => {
         const node = tfs[name];
         if (node == null) return "NEUTRAL";
-        if (typeof node === "string") return node;                 // flat/demo shape
         const t = node.trend;
         if (typeof t === "string") return t;
         if (t && typeof t.trend === "string") return t.trend;      // nested python shape
@@ -5344,11 +5341,11 @@ app.get("/api/moonshot/status/:sessionId", (req, res) => {
 // Enhanced MT5 trading execution endpoint
 app.post("/api/mt5/trade", async (req, res) => {
   try {
-    const { symbol, direction, volume, tp, sl, comment } = parseTradeOrder(req.body);
+    const { symbol, direction, volume, tp, sl, comment, demoOnly } = parseTradeOrder(req.body);
 
     try {
       const { stdout, stderr } = await runPython(
-        ["mt5_connector.py", "trade", symbol, direction, String(volume), String(tp), String(sl), comment],
+        ["mt5_connector.py", "trade", symbol, direction, String(volume), String(tp), String(sl), comment, ...(demoOnly ? ["demo-only"] : [])],
         { maxBuffer: 1024 * 1024 * 5, timeout: 15000 }
       );
       if (!stdout) {
@@ -5412,77 +5409,24 @@ app.post("/api/mt5/trade", async (req, res) => {
   const mt5ScanInFlight = new Map<string, Promise<any>>();
   const MT5_SCAN_CACHE_TTL_MS = 6000; // 6s TTL: frontend polls every 5s, prevents spawning python 12x/min
 
+  // Throws when there is no real scan. It must never fill in rows of its own: the
+  // auto-trader picks markets, and the page takes live prices, from this answer.
   async function performMT5Scan(exclude: string): Promise<any> {
+    let stdout: string;
     try {
-      const { stdout } = await runPython(["mt5_scanner.py", "scan", ...(exclude ? [exclude] : [])], {
+      ({ stdout } = await runPython(["mt5_scanner.py", "scan", ...(exclude ? [exclude] : [])], {
         maxBuffer: 1024 * 1024 * 10,
         timeout: 15000 // 15s max: Python startup capped at 12s, so always yields cleanly before client 60s timeout
-      });
-      
-      try {
-        const data = JSON.parse(stdout);
-        // Bridge raw mt5_scanner.py output → flat UI rankings shape
-        return normalizeMT5ScanPayload(data);
-      } catch (pErr: any) {
-        console.error("[MT5 SCAN PARSE ERROR]", pErr.message);
-        throw pErr;
-      }
+      }));
     } catch (err: any) {
-      // Check if stdout has valid data despite errors
-      if (err.stdout) {
-        try {
-          const data = JSON.parse(err.stdout);
-          return normalizeMT5ScanPayload(data);
-        } catch (pErr) {
-          // Fall through to demo fallback
-        }
-      }
-      
-      // MT5 not available — return rich demo scan data so the UI always updates
-      console.warn("[MT5 SCAN] MT5 terminal unavailable. Returning demo scan data.");
-      
-      const demoSymbols = [
-        "EURUSDm", "GBPUSDm", "USDJPYm", "AUDUSDm", "USDCADm",
-        "USDCHFm", "NZDUSDm", "EURJPYm", "GBPJPYm", "EURGBPm",
-        "XAUUSDm", "UKOILm", "USOILm"
-      ].filter(s => !exclude.split(",").map((x: string) => x.trim()).includes(s));
-      
-      const basePrices: Record<string, number> = {
-        EURUSDm: 1.0845, GBPUSDm: 1.2630, USDJPYm: 149.50, AUDUSDm: 0.6520,
-        USDCADm: 1.3680, USDCHFm: 0.8790, NZDUSDm: 0.5910, EURJPYm: 162.10,
-        GBPJPYm: 188.80, EURGBPm: 0.8585, XAUUSDm: 2345.50, UKOILm: 78.45, USOILm: 74.20
-      };
-      
-      const trends = ["BULLISH", "BEARISH", "NEUTRAL"];
-      const timeframes = ["M5", "M15", "H1", "H4"];
-      
-      const rankings = demoSymbols.map((symbol) => {
-        const lastPrice = basePrices[symbol] || 1.0;
-        const score = Math.round(50 + Math.random() * 45);
-        const trend = trends[Math.floor(Math.random() * trends.length)];
-        const confluencePct = Math.round(40 + Math.random() * 55);
-        const timeframeData: Record<string, string> = {};
-        timeframes.forEach(tf => {
-          timeframeData[tf] = trends[Math.floor(Math.random() * trends.length)];
-        });
-        return {
-          symbol,
-          score,
-          confluencePct,
-          bias: trend,
-          lastPrice,
-          timeframes: timeframeData
-        };
-      }).sort((a, b) => b.score - a.score);
-      
-      return {
-        ...normalizeMT5ScanPayload({
-          rankings,
-          analysis_summary: `Demo scan: ${rankings.length} markets analyzed. Best: ${rankings[0]?.symbol || 'N/A'} (Score: ${rankings[0]?.score || 0})`
-        }),
-        demo_mode: true
-      };
+      // The scanner may have printed its full answer before it was stopped.
+      if (!err.stdout) throw new Error("the MT5 scanner stopped without an answer (MT5 closed or too busy)");
+      stdout = err.stdout;
     }
+    const data = JSON.parse(stdout);
+    if (!data.success) throw new Error(data.error || "the MT5 scanner reported a failure");
+    // Bridge raw mt5_scanner.py output → flat UI rankings shape
+    return normalizeMT5ScanPayload(data);
   }
 
   // GET route for Scanning all MT5 markets to find the top performer with enhanced analysis (Async)
@@ -5507,9 +5451,7 @@ app.post("/api/mt5/trade", async (req, res) => {
       try {
         const inFlightData = await mt5ScanInFlight.get(cacheKey);
         return res.json(inFlightData);
-      } catch {
-        if (cached) return res.json(cached.data);
-      }
+      } catch { /* that scan failed: try once more below */ }
     }
 
     // 3. Initiate new scan promise with in-flight deduplication
@@ -5529,10 +5471,9 @@ app.post("/api/mt5/trade", async (req, res) => {
       const data = await scanPromise;
       return res.json(data);
     } catch (err: any) {
-      if (cached) {
-        return res.json(cached.data);
-      }
-      return res.status(500).json({ success: false, error: err.message || "Scan failed" });
+      // Not the cached scan: it is out of date here, and the page would take it as new.
+      console.warn("[MT5 SCAN] Failed:", err.message);
+      return res.status(503).json({ success: false, error: err.message || "Scan failed" });
     }
   });
 
@@ -5716,6 +5657,8 @@ app.post("/api/mt5/trade", async (req, res) => {
             equity: d.equity,
             freeMargin: d.margin_free,
             marginLevel: d.margin_level,
+            // MT5's trade_mode: 0 demo, 1 contest, 2 real
+            accountType: d.trade_mode === 0 ? "demo" : d.trade_mode === 2 ? "real" : "unknown",
             tradeAllowed: true,
             expertAdvisorsAllowed: true
           }
@@ -5746,6 +5689,13 @@ app.post("/api/mt5/trade", async (req, res) => {
     const cacheKey = symbol || "UNKNOWN";
     const now = Date.now();
 
+    // The verdict can become a real order, so it is only ever based on real candles.
+    const processedCandles: CandleData[] = Array.isArray(candles) ? candles : [];
+    const closes: number[] = processedCandles.map((c: any) => Number(c.close)).filter((v: number) => !isNaN(v));
+    if (closes.length < 5) {
+      return res.status(400).json({ success: false, error: "No MT5 candles were sent for this market, so there is nothing to analyse." });
+    }
+
     // 1. Fresh cache check (15s)
     const cached = intelCache.get(cacheKey);
     if (cached && (now - cached.timestamp < INTEL_CACHE_TTL_MS)) {
@@ -5773,67 +5723,6 @@ app.post("/api/mt5/trade", async (req, res) => {
         candlesLength: candles?.length || 0,
         currentPrice
       });
-
-      // Run full AMIS pipeline
-      // Build candles from available data
-      let processedCandles: CandleData[] = [];
-      // For MT5, candles are already provided in request body
-      if (Array.isArray(candles) && candles.length > 0) {
-        // Use provided candles (already normalized)
-        processedCandles = candles;
-      } else {
-        // Handle case where no candles provided
-        console.warn("[MT5 INTEL] No candles provided in request body");
-      }
-
-      // If no candles provided, try to fetch from MT5 or generate mock data
-      if (!Array.isArray(processedCandles) || processedCandles.length < 5) {
-        console.log("[MT5 INTEL] Attempting to fetch candle data from MT5...");
-        
-        // Try to fetch from MT5 scanner with timeout
-        try {
-          const { stdout } = await runPython(["mt5_scanner.py", "candles", parseSymbol(symbol || "EURUSDm")], { timeout: 10000 });
-          const candleData = JSON.parse(stdout);
-          if (candleData.success && Array.isArray(candleData.candles)) {
-            processedCandles = candleData.candles;
-            console.log("[MT5 INTEL] Fetched " + processedCandles.length + " candles from MT5");
-          }
-        } catch (fetchErr) {
-          console.warn("[MT5 INTEL] Could not fetch from MT5:", fetchErr.message);
-        }
-      }
-
-      // Final check - generate mock data if still no candles (for testing/demo)
-      if (!Array.isArray(processedCandles) || processedCandles.length < 5) {
-        console.log("[MT5 INTEL] Generating mock candle data for demo...");
-        const basePrice = currentPrice || 1.0;
-        processedCandles = [];
-        for (let i = 0; i < 50; i++) {
-          const randomChange = (Math.random() - 0.5) * 0.01 * basePrice;
-          const close = basePrice + randomChange;
-          const open = close + (Math.random() - 0.5) * 0.005 * basePrice;
-          const high = Math.max(open, close) + Math.random() * 0.003 * basePrice;
-          const low = Math.min(open, close) - Math.random() * 0.003 * basePrice;
-          processedCandles.push({
-            timestamp: (Math.floor(Date.now() / 1000) - (50 - i) * 900) * 1000,
-            open: open,
-            high: high,
-            low: low,
-            close: close,
-            volume: Math.floor(Math.random() * 1000) + 100
-          });
-        }
-        console.log("[MT5 INTEL] Generated " + processedCandles.length + " mock candles");
-      }
-
-      // Extract close prices from real candles
-      const closes: number[] = processedCandles.map((c: any) => Number(c.close)).filter((v: number) => !isNaN(v));
-      if (closes.length < 5) {
-        return res.status(400).json({
-          success: false,
-          error: "Insufficient candles for market analysis."
-        });
-      }
 
       const snapshot = generateMarketSnapshot(symbol, currentPrice, closes, processedCandles);
 
