@@ -14,6 +14,15 @@ import {
 import { DERIV_PUBLIC_WS_URL } from "../config/derivConfig";
 import { closeWebSocketGracefully } from "../utils/closeWebSocketGracefully";
 import {
+  appendTick,
+  endsTrade,
+  fromHistory,
+  readBarrierOffsets,
+  type BarrierOffsets,
+  type ChartTick,
+} from "../utils/accumulatorZone";
+import { AccumulatorChart, type TradeMark } from "./AccumulatorChart";
+import {
   fetchOptionsAccounts,
   requestAccountOtpUrl,
   redactDerivUrl,
@@ -54,7 +63,7 @@ const ASSET_PIP_SIZES: Record<string, number> = {
   R_10: 3,
   R_25: 3,
   R_50: 4,
-  R_75: 2,
+  R_75: 4,
   R_100: 2,
   RDBULL: 2,
   RDBEAR: 2,
@@ -98,6 +107,7 @@ interface OpenAccuContract {
   entrySpot: number;
   currentSpot: number;
   entryTime: number;
+  exitTime?: number;
   profit: number;
   profitPct: number;
   is_valid_to_sell: number;
@@ -105,6 +115,21 @@ interface OpenAccuContract {
   is_expired: number;
   status: string;
   current_tick: number;
+}
+
+const CHART_TICKS = 2000;
+
+/** Point an open socket at one market: its price history, live ticks and barrier sizes. */
+function streamMarket(ws: WebSocket, symbol: string) {
+  if (ws.readyState !== WebSocket.OPEN) return;
+  for (const request of [
+    { forget_all: "ticks" },
+    { ticks_history: symbol, count: 1000, end: "latest", style: "ticks" },
+    { ticks: symbol, subscribe: 1 },
+    { contracts_for: symbol },
+  ]) {
+    ws.send(JSON.stringify(request));
+  }
 }
 
 const GROWTH_RATES = [0.01, 0.02, 0.03, 0.04, 0.05];
@@ -421,6 +446,8 @@ export function DerivAccumulatorTrader() {
 
   // --- Live stream + trading state ---
   const [tickHistory, setTickHistory] = useState<number[]>([]);
+  const [chartTicks, setChartTicks] = useState<ChartTick[]>([]);
+  const [barrierOffsets, setBarrierOffsets] = useState<BarrierOffsets>({});
   const [wsStatus, setWsStatus] =
     useState<"connecting" | "connected" | "disconnected">("disconnected");
   const [isWsAuthorized, setIsWsAuthorized] = useState<boolean>(false);
@@ -727,6 +754,12 @@ export function DerivAccumulatorTrader() {
             });
           } else {
             setTickHistory(prices.slice(-40));
+            setChartTicks((live) =>
+              live.reduce(
+                (all, tick) => appendTick(all, tick, CHART_TICKS),
+                fromHistory(times, prices, CHART_TICKS),
+              ),
+            );
           }
           setLastTick({
             ask: lastPrice,
@@ -745,14 +778,22 @@ export function DerivAccumulatorTrader() {
         const tickData: DerivTick = data.tick;
         if (tickData.symbol === activeAssetRef.current.symbol) {
           setLastTick(tickData);
+          setChartTicks((prev) =>
+            appendTick(prev, { time: Number(tickData.epoch), value: Number(tickData.quote) }, CHART_TICKS),
+          );
           setTickHistory((prev) => {
             if (prev.length > 0 && prev[prev.length - 1] === tickData.quote) return prev;
             return [...prev.slice(-39), tickData.quote];
           });
           setOpenContract((prev) =>
-            prev ? { ...prev, currentSpot: tickData.quote } : null,
+            prev && prev.symbol === tickData.symbol ? { ...prev, currentSpot: tickData.quote } : prev,
           );
         }
+      }
+
+      // Barrier sizes per growth rate
+      if (data.msg_type === "contracts_for" && data.echo_req?.contracts_for === activeAssetRef.current.symbol) {
+        setBarrierOffsets(readBarrierOffsets(data.contracts_for));
       }
 
       // E. Accumulator proposal
@@ -899,6 +940,7 @@ export function DerivAccumulatorTrader() {
               entrySpot: Number(poc.entry_spot ?? 0),
               currentSpot: Number(poc.current_spot ?? 0),
               entryTime: Number(poc.date_start ?? 0),
+              exitTime: Number(poc.exit_spot_time ?? poc.sell_time ?? 0) || Math.floor(Date.now() / 1000),
               profit: Number(poc.profit ?? 0),
               profitPct: Number(poc.profit_percentage ?? 0),
               is_valid_to_sell: poc.is_valid_to_sell ?? 0,
@@ -976,16 +1018,7 @@ export function DerivAccumulatorTrader() {
           setIsWsAuthorized(false);
         }
 
-        const primarySym = activeAssetRef.current.symbol;
-        ws.send(
-          JSON.stringify({
-            ticks_history: primarySym,
-            count: 50,
-            end: "latest",
-            style: "ticks",
-          }),
-        );
-        ws.send(JSON.stringify({ ticks: primarySym, subscribe: 1 }));
+        streamMarket(ws, activeAssetRef.current.symbol);
 
         // NOTE: ACCU pricing is an account-only call — the public socket replies
         // AuthorizationRequired. Proposal polling (effect below) only starts once
@@ -1047,6 +1080,20 @@ export function DerivAccumulatorTrader() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [otpWsUrl, reconnectTrigger]);
 
+
+  // Another market was picked, by hand or by the autopilot. Nothing of the old market may
+  // stay behind: the vol-gate reads these ticks, and an old proposal would still be buyable.
+  const streamedSymbolRef = useRef<string>(activeAsset.symbol);
+  useEffect(() => {
+    if (streamedSymbolRef.current === activeAsset.symbol) return;
+    streamedSymbolRef.current = activeAsset.symbol;
+    setTickHistory([]);
+    setChartTicks([]);
+    setBarrierOffsets({});
+    setLastTick(null);
+    setProposal(null);
+    if (socketRef.current) streamMarket(socketRef.current, activeAsset.symbol);
+  }, [activeAsset.symbol]);
 
   // Re-request a fresh proposal whenever a trade input changes.
   useEffect(() => {
@@ -1377,11 +1424,26 @@ export function DerivAccumulatorTrader() {
   const highBarrierNum = proposal ? parseFloat(proposal.highBarrier) : NaN;
   const lowBarrierNum = proposal ? parseFloat(proposal.lowBarrier) : NaN;
   const currentSpot = lastTick?.quote ?? 0;
+  // The range follows the price tick by tick, so it is worked out from the last two ticks.
+  // The quoted barriers are seconds old, and there are none while a trade is open.
+  const zoneGrowthRate = openContract?.growthRate ?? growthRate;
+  const zoneOffset: number | undefined = barrierOffsets[String(zoneGrowthRate)];
   const hasCrossedBarrier =
-    !!lastTick &&
-    !isNaN(highBarrierNum) &&
-    !isNaN(lowBarrierNum) &&
-    (currentSpot >= highBarrierNum || currentSpot <= lowBarrierNum);
+    !!zoneOffset &&
+    chartTicks.length > 1 &&
+    endsTrade(chartTicks[chartTicks.length - 2].value, chartTicks[chartTicks.length - 1].value, zoneOffset);
+  const tradeMarks = useMemo<TradeMark[]>(
+    () =>
+      [...closedContracts, ...(openContract ? [openContract] : [])]
+        .filter((c) => c.symbol === activeAsset.symbol)
+        .flatMap((c): TradeMark[] => {
+          const entry: TradeMark = { time: c.entryTime, kind: "open", text: `Buy ${(c.growthRate * 100).toFixed(0)}%` };
+          if (!c.exitTime) return [entry];
+          const money = `${c.profit >= 0 ? "+" : "-"}$${Math.abs(c.profit).toFixed(2)}`;
+          return [entry, { time: c.exitTime, kind: c.profit >= 0 ? "won" : "lost", text: money }];
+        }),
+    [closedContracts, openContract, activeAsset.symbol],
+  );
   const activePipSize = ASSET_PIP_SIZES[activeAsset.symbol] ?? 2;
 
   // Full multi-market analysis table: the charted symbol's own stats plus
@@ -1648,164 +1710,24 @@ export function DerivAccumulatorTrader() {
                     : "bg-emerald-100 text-emerald-700"
                 }`}
               >
-                {hasCrossedBarrier ? "⚠ BARRIER CROSSED" : "● INSIDE ZONE"}
+                {!zoneOffset ? "LOADING RANGE" : hasCrossedBarrier ? "⚠ BARRIER CROSSED" : "● INSIDE ZONE"}
               </span>
             </div>
 
-            {tickHistory.length > 1 ? (
-              (() => {
-                const min = Math.min(...tickHistory);
-                const max = Math.max(...tickHistory);
-                const padding = (max - min) * 0.1 || 1;
-                const yMin = min - padding;
-                const yMax = max + padding;
-
-                const width = 1000;
-                const height = 300;
-                const padLeft = 100;
-                const padRight = 40;
-                const padTop = 20;
-                const padBottom = 40;
-                const plotW = width - padLeft - padRight;
-                const plotH = height - padTop - padBottom;
-
-                const svgCoords = tickHistory.map((val, idx) => {
-                  const x = padLeft + (idx / (tickHistory.length - 1)) * plotW;
-                  const y = padTop + plotH - ((val - yMin) / (yMax - yMin)) * plotH;
-                  return { x, y, val };
-                });
-
-                const barrierY = (val: number) =>
-                  padTop + plotH - ((val - yMin) / (yMax - yMin)) * plotH;
-                const clamp = (y: number) =>
-                  Math.max(padTop, Math.min(padTop + plotH, y));
-                const highY = isNaN(highBarrierNum) ? padTop : clamp(barrierY(highBarrierNum));
-                const lowY = isNaN(lowBarrierNum)
-                  ? padTop + plotH
-                  : clamp(barrierY(lowBarrierNum));
-                const bandColor = hasCrossedBarrier ? "#cc2e3d" : "#008832";
-
-                return (
-                  <div className="relative w-full h-[300px] select-none">
-                    <svg
-                      viewBox="0 0 1000 300"
-                      className="w-full h-full overflow-visible"
-                      preserveAspectRatio="none"
-                    >
-                      <defs>
-                        <linearGradient id="accuGradient" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor={bandColor} stopOpacity="0.18" />
-                          <stop offset="100%" stopColor={bandColor} stopOpacity="0.02" />
-                        </linearGradient>
-                      </defs>
-
-                      {/* Barrier band */}
-                      {!isNaN(highBarrierNum) && !isNaN(lowBarrierNum) && (
-                        <rect
-                          x={padLeft}
-                          y={highY}
-                          width={plotW}
-                          height={Math.max(0, lowY - highY)}
-                          fill={bandColor}
-                          fillOpacity="0.08"
-                        />
-                      )}
-
-                      {/* Axes */}
-                      <line
-                        x1={padLeft}
-                        y1={padTop + plotH}
-                        x2={width - padRight}
-                        y2={padTop + plotH}
-                        stroke="#cbd5e1"
-                        strokeWidth="1.5"
-                      />
-                      <line
-                        x1={padLeft}
-                        y1={padTop}
-                        x2={padLeft}
-                        y2={padTop + plotH}
-                        stroke="#cbd5e1"
-                        strokeWidth="1.5"
-                      />
-
-                      {/* Barrier lines */}
-                      {!isNaN(highBarrierNum) && (
-                        <line
-                          x1={padLeft}
-                          y1={highY}
-                          x2={width - padRight}
-                          y2={highY}
-                          stroke={bandColor}
-                          strokeWidth="1.5"
-                          strokeDasharray="6,4"
-                        />
-                      )}
-                      {!isNaN(lowBarrierNum) && (
-                        <line
-                          x1={padLeft}
-                          y1={lowY}
-                          x2={width - padRight}
-                          y2={lowY}
-                          stroke={bandColor}
-                          strokeWidth="1.5"
-                          strokeDasharray="6,4"
-                        />
-                      )}
-
-
-                      {/* Area + price line */}
-                      <path
-                        d={`M ${svgCoords[0]?.x},${padTop + plotH} L ${svgCoords
-                          .map((c) => `${c.x},${c.y}`)
-                          .join(" L ")} L ${svgCoords[svgCoords.length - 1]?.x},${
-                          padTop + plotH
-                        } Z`}
-                        fill="url(#accuGradient)"
-                      />
-                      <path
-                        d={`M ${svgCoords.map((c) => `${c.x},${c.y}`).join(" L ")}`}
-                        fill="none"
-                        stroke={bandColor}
-                        strokeWidth="3"
-                        strokeLinecap="round"
-                      />
-
-                      {/* Barrier labels */}
-                      {!isNaN(highBarrierNum) && (
-                        <text
-                          x={padLeft + 6}
-                          y={highY - 5}
-                          fill={bandColor}
-                          fontSize="10"
-                          fontWeight="900"
-                          fontFamily="monospace"
-                        >
-                          HIGH BARRIER: {highBarrierNum.toFixed(ASSET_PIP_SIZES[activeAsset.symbol] ?? 2)}
-                        </text>
-                      )}
-                      {!isNaN(lowBarrierNum) && (
-                        <text
-                          x={padLeft + 6}
-                          y={lowY + 13}
-                          fill={bandColor}
-                          fontSize="10"
-                          fontWeight="900"
-                          fontFamily="monospace"
-                        >
-                          LOW BARRIER: {lowBarrierNum.toFixed(activePipSize)}
-                        </text>
-                      )}
-                    </svg>
-
-                    <div className="absolute top-2.5 left-2 bg-white/90 border border-slate-200 p-2 rounded-xl text-[9px] font-mono shadow-2xs">
-                      <span className="text-slate-600 font-extrabold">
-                        ● Authentic Deriv Stream ({activeAsset.name})
-                      </span>
-                    </div>
-                  </div>
-                );
-              })()
+            {chartTicks.length > 1 ? (
+              <>
+                <AccumulatorChart
+                  symbol={activeAsset.symbol}
+                  pipSize={activePipSize}
+                  ticks={chartTicks}
+                  offset={zoneOffset}
+                  trades={tradeMarks}
+                />
+                <p className="mt-2 text-[10px] text-slate-500 text-left">
+                  Green lines: the range each tick had to stay inside at {(zoneGrowthRate * 100).toFixed(0)}% growth.
+                  Red dots: ticks that would have ended a trade. Scroll or pinch to zoom, drag to look back.
+                </p>
+              </>
             ) : (
               <div className="flex flex-col items-center justify-center h-[300px] text-slate-400 space-y-2">
                 <RefreshCw className="w-8 h-8 text-[#f0b90b] animate-spin" />
