@@ -39,6 +39,7 @@ import {
   metaLabelDecision,
   inNewsBlackout,
   spreadOk,
+  MAX_SPREAD_SHARE,
   atrGateOk,
   vectorizeFeatures,
   type LogisticModel,
@@ -53,6 +54,9 @@ import {
 import { calculateADX } from "../utils/technicalIndicators";
 import { ReversalExitWatcher, MAX_SCAN_AGE_MS } from "../utils/reversalExit";
 import { isSetupAllowed, type Mt5AccountType } from "../utils/setupGate";
+import { decide, forexVotes, replayForex, stoppedEarly, type Arguments, type Debate } from "../utils/tradeDebate";
+import { TradeDebateCard, useDebateSwitch } from "./TradeDebateCard";
+import { alignPartner, askStrategies, averageRange, describeOpinion, describeStuck, LOOKBACK, partnerOf, STRATEGIES_TESTED, whoIsStuck, type Bar } from "../utils/quantStrategies";
 import {
   TrendingUp,
   TrendingDown,
@@ -380,6 +384,8 @@ const SESSION_SCALP_REQUIRE_BREAKOUT = true; // must be a structural breakout, n
  * covering the strongest markets, instead of only ever trying the #1.
  */
 const AMIS_MAX_CANDIDATES = 3;
+// How far price may move while the debate runs, as a share of the stop distance.
+const MAX_DEBATE_DRIFT = 0.2;
 
 /** How long a prediction is observed before it is scored WIN / LOSS / VOID. */
 const PREDICTION_HORIZON_SEC = 900; // 15 minutes
@@ -819,7 +825,13 @@ export function ForexMT5Trader() {
   });
 
   // 5. TERMINAL DOCK STATE
-  const [activeTab, setActiveTab] = useState<"TRADE" | "PENDING" | "HISTORY" | "NEWS" | "JOURNAL" | "REASONING" | "MATRIX" | "SMC">("MATRIX");
+  const [activeTab, setActiveTab] = useState<"TRADE" | "PENDING" | "HISTORY" | "NEWS" | "JOURNAL" | "REASONING" | "DEBATE" | "MATRIX" | "SMC">("MATRIX");
+
+  const [debateOn, setDebateOn] = useDebateSwitch("mt5");
+  const debateOnRef = useRef(debateOn); // a cycle runs for minutes, so it reads this
+  debateOnRef.current = debateOn;
+  const [debate, setDebate] = useState<Debate | null>(null);
+  const [debateStatus, setDebateStatus] = useState("");
   const [marketMatrix, setMarketMatrix] = useState<Array<{
     symbol: string;
     score: number;
@@ -1776,6 +1788,7 @@ export function ForexMT5Trader() {
     ticket: number | null;
     shouldTrade: boolean;
     skipReason: string;
+    debate?: "approved" | "stopped";
     features?: {
       adx: number | null;
       atrPercentile: number | null;
@@ -1843,7 +1856,63 @@ export function ForexMT5Trader() {
   // legitimate multi-market cycle is still running — precisely the overlap the
   // guard exists to prevent. (It was 90s, which is shorter than a SINGLE Kimi
   // call of 45-100s, so it fired on every healthy cycle and let cycles overlap.)
-  const AMIS_CYCLE_WATCHDOG_MS = AMIS_MAX_CANDIDATES * 180000 + 120000; // 11 min: must exceed AMIS_MAX_CANDIDATES x 150s server Kimi cap, or the watchdog releases the guard mid-cycle and lets cycles overlap
+  const AMIS_CYCLE_WATCHDOG_MS = AMIS_MAX_CANDIDATES * 420000 + 120000; // 23 min: must exceed AMIS_MAX_CANDIDATES x (150s server Kimi cap + debate), or the watchdog releases the guard mid-cycle and lets cycles overlap
+
+  /** The cheap checks run first; the AI is only asked when they have not already said no. */
+  const debateTrade = async (idea: {
+    symbol: string; side: "BUY" | "SELL"; slPips: number; tpPips: number; spreadPips: number; pipSize: number; digits: number;
+    votes: Parameters<typeof forexVotes>[0]; facts: string[];
+  }): Promise<Debate> => {
+    setDebateStatus(`Debating ${idea.side} ${idea.symbol}. This can take a few minutes.`);
+    const pastBars = async (symbol: string): Promise<Bar[]> => {
+      try {
+        const res = await fetchWithTimeout(`/api/mt5/candles?symbol=${symbol}&timeframe=${timeframe}&count=1500`, 45000);
+        const data = await res.json();
+        return data.success && Array.isArray(data.candles) ? data.candles.slice(0, -1) : []; // the last bar is not finished
+      } catch {
+        return []; // the replay then says there were too few
+      }
+    };
+    const past = await pastBars(idea.symbol);
+    const linked = partnerOf(idea.symbol);
+    const partner = linked ? await pastBars(linked) : [];
+    const slDistance = idea.slPips * idea.pipSize, tpDistance = idea.tpPips * idea.pipSize, spread = idea.spreadPips * idea.pipSize;
+    const replay = replayForex(past, idea.side, { slDistance, tpDistance, spread });
+    const range = past.length > LOOKBACK ? averageRange(past, past.length - 1) : 0;
+    const strategies = range > 0
+      ? askStrategies(past, idea.side, { stop: slDistance / range, target: tpDistance / range }, spread, partner.length ? alignPartner(past, partner) : undefined)
+      : [];
+    const stuck = range > 0 ? describeStuck(whoIsStuck(past, past.length - 1), idea.digits) : undefined;
+    const speaking = strategies.filter((o) => o.says !== "nothing").map(describeOpinion);
+    const votes = forexVotes(idea.votes);
+    let args: Arguments | undefined;
+    if (!stoppedEarly(votes, replay)) {
+      try {
+        const res = await fetch("/api/debate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            symbol: idea.symbol, side: idea.side,
+            facts: [
+              ...idea.facts,
+              `Last 20 ${timeframe} closes, oldest first: ${past.slice(-20).map((c) => c.close).join(", ")}.`,
+              `The same trade at ${replay.trades} similar past moments won ${replay.wins} times and made ${replay.average.toFixed(3)} per 1 at risk, after the spread.`,
+              ...(stuck ? [stuck] : []),
+              ...(strategies.length ? [speaking.length ? `Quant strategies that have a view on this trade: ${speaking.join("; ")}. ${STRATEGIES_TESTED}` : "None of the quant strategies has a view right now."] : []),
+            ].map((fact) => fact.slice(0, 1500)),
+          }),
+          signal: AbortSignal.timeout(300000),
+        });
+        const data = await res.json();
+        if (data.success) args = data.arguments;
+      } catch { /* no answer: decide() then stops the trade */ }
+    }
+    const result: Debate = { ...decide({ symbol: idea.symbol, side: idea.side }, votes, replay, args), strategies, stuck };
+    setDebate(result);
+    setDebateStatus("");
+    addLog(`[DEBATE] ${result.approved ? "Approved" : "Stopped"} ${idea.side} ${idea.symbol}: ${result.reason}`);
+    return result;
+  };
 
   const handleRunAiAnalysis = async () => {
     // RE-ENTRANCY GUARD: the Kimi call can take well over a minute (reasoning model),
@@ -2461,6 +2530,7 @@ export function ForexMT5Trader() {
       // Every risk block below SETS this (instead of break/continue-ing past the
       // ledger) so the bottom-of-loop write records the verdict with its reason.
       let riskBlockReason = "";
+      let debated: Debate | null = null;
       // Account-wide blocks must stop the whole queue; per-symbol blocks fall
       // through to the next candidate.
       let abortCycle = false;
@@ -2536,16 +2606,18 @@ export function ForexMT5Trader() {
           }
         }
 
-        // PRO TRADER RISK CHECK 0b: LIVE-SPREAD CAP (spread ≤ SL/4)
-        // Paying more than a quarter of the planned stop in spread means the
-        // trade starts 25%+ underwater on noise alone. Independent of the SL-
-        // distance guard below (that one checks the SOLVED stop vs spread;
-        // this one checks the LIVE spread vs the solved stop at entry time).
-        if (!riskBlockReason && !spreadOk({
-          minutesToNews: null, spreadPips: snapSpread, slPips,
-          atrPercentile: snapAtrPct, counterTrendBlocked: counterTrend, h1h4Agree: featH1H4(finalSignal),
-        })) {
-          const msg = `Spread cap on ${activeSymbolObj.symbol}: live spread ${snapSpread ?? "n/a"}p exceeds SL/4 (${(slPips / 4).toFixed(1)}p on a ${slPips}p stop). Entry cost too high — sitting out.`;
+        // PRO TRADER RISK CHECK 0b: LIVE-SPREAD CAP
+        // Every trade pays the spread, won or lost. It is read fresh on each call,
+        // because the AI and the debate take minutes and a spread can jump.
+        const overSpreadCap = (): string => {
+          const spreadPips = symbolsRef.current.find((s) => s.symbol === activeSymbolObj.symbol)?.spreadPips || null;
+          if (spreadOk({ spreadPips, slPips })) return "";
+          return `Spread cap on ${activeSymbolObj.symbol}: ` + (spreadPips == null
+            ? "the live spread is not known."
+            : `the ${spreadPips.toFixed(1)}p spread is ${((spreadPips / slPips) * 100).toFixed(1)}% of the ${slPips}p stop (limit ${MAX_SPREAD_SHARE * 100}%). Entry cost too high — sitting out.`);
+        };
+        if (!riskBlockReason && overSpreadCap()) {
+          const msg = overSpreadCap();
           addLog(`[PRO SPREAD CAP] ${msg}`);
           setProTraderThoughts(prev => [{
             id: `thought-spread-${Date.now()}`,
@@ -2694,6 +2766,64 @@ export function ForexMT5Trader() {
           riskBlockReason = `Skipped ${finalSignal} on ${activeSymbolObj.symbol}: SL ${slPips}p < min ${minSlPips.toFixed(1)}p (2x spread ${liveSpreadPips.toFixed(1)}p). Spread-noise stop-out risk.`;
         }
 
+        // THE DEBATE: last, because it is the slowest check.
+        if (!riskBlockReason && debateOnRef.current) {
+          const side = finalSignal as "BUY" | "SELL";
+          const startedAt = Date.now();
+          const h1h4 = featH1H4(finalSignal);
+          debated = await debateTrade({
+            symbol: activeSymbolObj.symbol, side, slPips, tpPips, spreadPips: liveSpreadPips, pipSize: activeSymbolObj.pipSize, digits: activeSymbolObj.digits,
+            votes: { riskPercent, openTrades: positions.length, counterTrend, intoRaid: raidVeto, h1h4Agree: h1h4, slPips, tpPips, spreadPips: liveSpreadPips },
+            facts: [
+              `${activeSymbolObj.name}, ${timeframe} chart, price ${entry}.`,
+              `Stop ${slPips} pips away at ${slPrice}, target ${tpPips} pips away at ${tpPrice}, spread ${liveSpreadPips.toFixed(1)} pips.`,
+              `Trend (20 and 50 bar averages): ${jysr.trend}. RSI(14): ${wilderRSI(closes, 14).toFixed(1)}. ADX(14): ${snapAdx?.toFixed(1) ?? "unknown"}.`,
+              `Recent price swings are bigger than ${snapAtrPct?.toFixed(0) ?? "an unknown"}% of the swings before them.`,
+              `The 1-hour and 4-hour charts ${h1h4 == null ? "are unknown" : h1h4 ? "agree with this trade" : "do not both agree with this trade"}.`,
+              `Price action: ${priceActionShortLabel(priceAction)}. Session: ${sessionShortLabel(sessionState)}.`,
+              featMinsNews == null ? "No big news is scheduled."
+                : featMinsNews < 0 ? `The nearest big news came out ${Math.round(-featMinsNews)} minutes ago.`
+                : `Next big news in ${Math.round(featMinsNews)} minutes.`,
+            ],
+          });
+          // The debate takes minutes, so what was true before it may not be now.
+          const minutes = (Date.now() - startedAt) / 60000;
+          if (!debated.approved) {
+            riskBlockReason = `The debate stopped ${finalSignal} ${activeSymbolObj.symbol}: ${debated.reason}`;
+          } else if (!isAiAutoTraderActiveRef.current || accountTypeRef.current !== account) {
+            riskBlockReason = "AI Trader was switched off, or MT5 changed account, during the debate.";
+            abortCycle = true;
+          } else if (featMinsNews != null && featMinsNews > 0 && featMinsNews - minutes < 5) {
+            riskBlockReason = `Big news for ${activeSymbolObj.symbol} came too close during the debate.`;
+          } else if (overSpreadCap()) {
+            riskBlockReason = overSpreadCap();
+          } else {
+            // The newest 1-minute bar: the ticks route only covers a few markets.
+            const live = await fetchWithTimeout(`/api/mt5/candles?symbol=${activeSymbolObj.symbol}&timeframe=M1&count=1`, 15000)
+              .then((r) => r.json()).catch(() => null);
+            const bid = Number(live?.success && live.candles?.[live.candles.length - 1]?.close);
+            const moved = Math.abs(bid - entry) / activeSymbolObj.pipSize;
+            if (!(bid > 0) || moved > slPips * MAX_DEBATE_DRIFT) {
+              riskBlockReason = bid > 0
+                ? `${activeSymbolObj.symbol} moved ${moved.toFixed(1)} pips during the debate, so the stop and target no longer fit.`
+                : `No fresh price for ${activeSymbolObj.symbol} after the debate.`;
+            }
+          }
+          if (riskBlockReason) {
+            if (debated.approved) {
+              addLog(`[DEBATE] Approved, but not traded: ${riskBlockReason}`);
+              setDebateStatus(`Not traded: ${riskBlockReason}`);
+            }
+            setProTraderThoughts(prev => [{
+              id: `thought-debate-${Date.now()}`,
+              timestamp: new Date().toLocaleTimeString(),
+              stage: "TRADE DEBATE",
+              thought: riskBlockReason,
+              type: "risk" as const
+            }, ...prev].slice(0, 30));
+          }
+        }
+
         // Execute real MT5 trade using exact prediction parameters!
         // Skipped entirely when a risk block above set riskBlockReason.
         if (!riskBlockReason) {
@@ -2809,6 +2939,7 @@ export function ForexMT5Trader() {
               : setupGatePasses
                 ? "Gate passed but the order was not accepted by MT5 (see [AI AUTO-TRADER] log)."
                 : skipReason,
+          debate: debated && !debated.unfinished ? (debated.approved ? "approved" : "stopped") : undefined,
           features: {
             adx: snapAdx,
             atrPercentile: snapAtrPct,
@@ -4865,6 +4996,13 @@ export function ForexMT5Trader() {
             </button>
 
             <button
+              onClick={() => setActiveTab("DEBATE")}
+              className={`px-3 py-1 rounded font-bold transition ${activeTab === "DEBATE" ? "bg-[#0d1117] text-[#58a6ff] border border-[#30363d]" : "text-[#8b949e] hover:text-white"}`}
+            >
+              Trade Debate
+            </button>
+
+            <button
               onClick={() => {
                 setActiveTab("MATRIX");
                 fetchMarketMatrix();
@@ -5227,6 +5365,20 @@ export function ForexMT5Trader() {
                 <div key={idx} className="hover:text-white">{log}</div>
               ))}
             </div>
+          )}
+
+          {activeTab === "DEBATE" && (
+            <TradeDebateCard dark on={debateOn} setOn={setDebateOn} debate={debate} status={debateStatus}>
+              {predictionStats?.debate && (["approved", "stopped"] as const).map((kind) => {
+                const { wins, losses, avgR } = predictionStats.debate[kind];
+                return (
+                  <div key={kind}>
+                    Ideas it {kind}, checked later: {wins} right, {losses} wrong
+                    {avgR != null && ` (average ${avgR >= 0 ? "+" : ""}${avgR.toFixed(2)} per 1 at risk)`}
+                  </div>
+                );
+              })}
+            </TradeDebateCard>
           )}
 
           {activeTab === "REASONING" && (

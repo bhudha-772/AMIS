@@ -22,6 +22,9 @@ import {
   type ChartTick,
 } from "../utils/accumulatorZone";
 import { AccumulatorChart, type TradeMark } from "./AccumulatorChart";
+import { TradeDebateCard, useDebateSwitch } from "./TradeDebateCard";
+import { DerivDebater } from "../utils/derivDebate";
+import type { Debate } from "../utils/tradeDebate";
 import {
   fetchOptionsAccounts,
   requestAccountOtpUrl,
@@ -191,6 +194,7 @@ const VOL_GATE_MAX_RATIO = 0.9;
 // re-analyze, and extra request volume on a connection that may already be
 // under load.
 const BUY_RETRY_COOLDOWN_MS = 6000;
+const DEBATE_KEEP_MS = 60000;
 // NOTE: a fixed-dollar take-profit cap was tried and reverted - confirmed
 // live that it made every one of the 10 supported symbols unfavorable at
 // once, because the real edges that exist right now specifically depend on
@@ -457,6 +461,15 @@ export function DerivAccumulatorTrader() {
   const [openContract, setOpenContract] = useState<OpenAccuContract | null>(null);
   const [closedContracts, setClosedContracts] = useState<OpenAccuContract[]>([]);
   const [isBuying, setIsBuying] = useState<boolean>(false);
+
+  // The debate about the trade the autopilot wants. One verdict is good for one trade,
+  // and only for a minute; the quote it was about is replaced every few seconds.
+  const [debateOn, setDebateOn] = useDebateSwitch("accumulator");
+  const [debate, setDebate] = useState<Debate | null>(null);
+  const [debateStatus, setDebateStatus] = useState("");
+  const debaterRef = useRef<DerivDebater | null>(null);
+  const debateVerdictRef = useRef<{ idea: string; at: number; approved: boolean | "waiting" } | null>(null);
+  useEffect(() => () => debaterRef.current?.close(), []);
   const [isClosing, setIsClosing] = useState<boolean>(false);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -1342,6 +1355,34 @@ export function DerivAccumulatorTrader() {
     socketRef.current?.send(JSON.stringify({ sell: openContract.contractId, price: 1 }));
   };
 
+  useEffect(() => {
+    if (!autoPilotEnabled || !debateOn) return;
+    debaterRef.current ??= new DerivDebater();
+    debaterRef.current.prepare(activeAsset.symbol);
+  }, [autoPilotEnabled, debateOn, activeAsset]);
+
+  const debateIdea = (idea: string, stats: ReturnType<typeof computeAccuStrategyStats>, calm: number) => {
+    const settle = (approved: boolean | "waiting") => { debateVerdictRef.current = { idea, at: Date.now(), approved }; };
+    settle("waiting");
+    setDebateStatus("Debating...");
+    debaterRef.current ??= new DerivDebater();
+    debaterRef.current
+      .accumulator({
+        symbol: activeAsset.symbol, growth: autoPilotGrowthRate, hold: stats.bestHoldTicks, stake: stakeRef.current, balance, live: tickHistoryRef.current,
+        calm, calmLimit: VOL_GATE_MAX_RATIO, derivRuns: stats.ev / stakeRef.current,
+        own: closedContracts.filter((c) => c.symbol === activeAsset.symbol && c.growthRate === autoPilotGrowthRate),
+      })
+      .then((result) => {
+        settle(result.approved);
+        setDebate(result);
+        setDebateStatus("");
+      })
+      .catch((err) => {
+        settle(false);
+        setDebateStatus(`No trade: the debate could not run. ${err.message}`);
+      });
+  };
+
   // --- Autopilot: evaluate each fresh proposal (every ~2.5s via the poller
   // above) against Deriv's own real survival-tick data. Computes the
   // EV-optimal hold length and its dollar take-profit target; if the
@@ -1376,7 +1417,13 @@ export function DerivAccumulatorTrader() {
     setAutoPilotVolGate(volGate);
 
     autoPilotEvaluatedProposalIdRef.current = proposal.id;
-    const decision: "entered" | "held" = stats.favorable && volGate.safe ? "entered" : "held";
+    const idea = `${activeAsset.symbol} ${autoPilotGrowthRate} ${stats.bestHoldTicks}`;
+    const known = debateVerdictRef.current;
+    const verdict = known?.idea === idea && Date.now() - known.at < DEBATE_KEEP_MS ? known.approved : null;
+    const wantsIn = stats.favorable && volGate.safe;
+    if (wantsIn && debateOn && verdict === null) debateIdea(idea, stats, volGate.volRatio);
+    const enter = wantsIn && (!debateOn || verdict === true);
+    const decision: "entered" | "held" = enter ? "entered" : "held";
     const logId = ++autoPilotLogIdRef.current;
     setAutoPilotLog((prev) => [
       {
@@ -1393,7 +1440,8 @@ export function DerivAccumulatorTrader() {
       ...prev,
     ].slice(0, 40));
 
-    if (stats.favorable && volGate.safe) {
+    if (enter) {
+      debateVerdictRef.current = null; // the next trade needs a debate of its own
       console.log(
         `[ACCU AUTOPILOT] Entering: hold ${stats.bestHoldTicks} ticks, wilson-survival ${(stats.wilsonSurvivalAtHold * 100).toFixed(1)}%, target +$${stats.targetProfitDollar.toFixed(2)}, EV=$${stats.ev.toFixed(4)} (n=${stats.sampleSize}), vol-gate ${volGate.volRatio.toFixed(2)}x.`,
       );
@@ -1407,6 +1455,8 @@ export function DerivAccumulatorTrader() {
       );
       pendingAutoPilotLogIdRef.current = logId;
       handleBuy();
+    } else if (wantsIn) {
+      console.log(`[ACCU AUTOPILOT] Held: ${verdict === false ? "the debate stopped it" : "waiting for the debate"}.`);
     } else if (stats.favorable && !volGate.safe) {
       console.log(
         `[ACCU AUTOPILOT] Held: EV=$${stats.ev.toFixed(4)} looks favorable but vol-gate failed (${volGate.volRatio.toFixed(2)}x of barrier width) - recent price action already too close to/past the live barrier.`,
@@ -1417,7 +1467,7 @@ export function DerivAccumulatorTrader() {
       );
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [proposal, autoPilotEnabled, autoPilotGrowthRate, openContract, isBuying]);
+  }, [proposal, autoPilotEnabled, autoPilotGrowthRate, openContract, isBuying, debateOn]);
 
   // --- Derived display values ---
   const currencySymbol = authInfo ? authInfo.currency : "USD";
@@ -2024,6 +2074,8 @@ export function DerivAccumulatorTrader() {
                 so holding steady on it would mean missing a trade elsewhere.
               </p>
             </div>
+
+            <TradeDebateCard on={debateOn} setOn={setDebateOn} debate={debate} status={debateStatus} />
 
             {/* AUTOPILOT REASONING LOG — observe -> decide -> (act -> settle)
                 made visible, with real settlement outcomes linked back. */}

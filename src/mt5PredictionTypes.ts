@@ -49,6 +49,8 @@ export interface MT5PredictionRecord {
   shouldTrade: boolean;
   /** Human-readable reason the trade did NOT fire. Empty string when it did. */
   skipReason: string;
+  /** What the trade debate decided. Missing when it did not run. */
+  debate?: "approved" | "stopped";
 
   // ── observation results (filled by the resolver) ──
   status: PredictionStatus;
@@ -93,6 +95,8 @@ export interface MT5PredictionStats {
   /** Net R-multiple across resolved first-touch rows (spread-adjusted). */
   netR: number | null;
   avgRPerTrade: number | null;
+  /** Real results of ideas the debate approved and stopped, to see if it helps. */
+  debate: Record<"approved" | "stopped", { wins: number; losses: number; avgR: number | null }>;
   /** TP_FIRST / (TP_FIRST + SL_FIRST), % — the honest hit-rate. */
   tpFirstRatePct: number | null;
   /** Per setup-quality accuracy, so Kimi's grading can be audited over time. */

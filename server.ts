@@ -477,6 +477,7 @@ import {
   parseTradeOrder,
   runPython
 } from "./src/serverSecurity";
+import { parseDebateRequest, runDebate } from "./src/debateApi";
 import { computeHorizonForecast } from "./src/probabilityEngine";
 import {
   runHistoricalBacktest,
@@ -5429,6 +5430,20 @@ app.post("/api/mt5/trade", async (req, res) => {
     return normalizeMT5ScanPayload(data);
   }
 
+  // Two AIs argue about one trade and a third judges. Never places an order.
+  app.post("/api/debate", async (req, res) => {
+    try {
+      const request = parseDebateRequest(req.body);
+      const result = await runDebate(request, (prompt, schema, system) =>
+        (callMoonshotAI as any)(prompt, schema, system, { priority: 0 }));
+      return res.json({ success: true, arguments: result });
+    } catch (err: any) {
+      if (err instanceof InputError) return res.status(400).json({ success: false, error: err.message });
+      console.error("[DEBATE ERROR]", err?.message || err);
+      return res.status(502).json({ success: false, error: "The AI did not finish the debate." });
+    }
+  });
+
   // GET route for Scanning all MT5 markets to find the top performer with enhanced analysis (Async)
   app.get("/api/mt5/scan", async (req, res) => {
     let exclude: string;
@@ -6081,6 +6096,7 @@ Return strictly JSON matching the schema.`;
         ticket: b.ticket != null ? Number(b.ticket) : null,
         shouldTrade: b.shouldTrade !== false,
         skipReason: b.skipReason ? String(b.skipReason).slice(0, 300) : "",
+        debate: b.debate === "approved" || b.debate === "stopped" ? b.debate : undefined,
         features,
       });
 

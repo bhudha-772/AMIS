@@ -49,7 +49,12 @@ export class DerivHistory {
     const socket = await this.open();
     const id = ++this.lastId;
     const answer = await new Promise<any>((resolve) => {
-      const timer = setTimeout(() => resolve({ error: { message: "Deriv did not answer in time. Try again." } }), ANSWER_TIMEOUT_MS);
+      const timer = setTimeout(() => {
+        resolve({ error: { message: "Deriv did not answer in time. Try again." } });
+        // The connection has gone silent, so the next question gets a new one.
+        if (this.socket === socket) this.socket = null;
+        socket.close();
+      }, ANSWER_TIMEOUT_MS);
       this.waiting.set(id, (data) => { clearTimeout(timer); resolve(data); });
       socket.send(JSON.stringify({ ...request, req_id: id }));
     });
@@ -66,7 +71,8 @@ export class DerivHistory {
     let decimals = 2;
     while (times.length < count && !(times[0] <= since)) {
       const end = times.length ? String(times[0] - 1) : "latest";
-      const answer = await this.ask({ ticks_history: symbol, count: PAGE, end, style: "ticks" });
+      const page = { ticks_history: symbol, count: PAGE, end, style: "ticks" };
+      const answer = await this.ask(page).catch(() => this.ask(page)); // Deriv sometimes drops one
       const older: number[] = (answer.history?.times ?? []).map(Number);
       if (older.length === 0 || older[older.length - 1] >= times[0]) break; // no older ticks
       times = [...older, ...times];
@@ -85,6 +91,16 @@ export class DerivHistory {
       proposal: 1, amount: stake, basis: "stake", currency: "USD", underlying_symbol: symbol,
       contract_type: kinds[bet.type], duration: 1, duration_unit: "t",
       ...("digit" in bet ? { barrier: String(bet.digit) } : {}),
+    });
+    return Number(proposal.payout) / stake;
+  }
+
+  /** Total Deriv pays back per 1 staked when a Higher/Lower bet wins. Offset is signed. */
+  async higherLowerPayout(symbol: string, side: "HIGHER" | "LOWER", offset: number, ticks: number): Promise<number> {
+    const stake = 100;
+    const { proposal } = await this.ask({
+      proposal: 1, amount: stake, basis: "stake", currency: "USD", underlying_symbol: symbol,
+      contract_type: side, duration: ticks, duration_unit: "t", barrier: `${offset >= 0 ? "+" : ""}${offset}`,
     });
     return Number(proposal.payout) / stake;
   }

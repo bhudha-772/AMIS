@@ -245,12 +245,12 @@ export function runMetaLabelTests(): { passed: number; failed: number; errors: s
   assert(inNewsBlackout({ ...hiNews, newsImpact: "low", minutesToNews: 1 }) === false,
     `Low-impact news never triggers the blackout`);
   const calm: FilterContext = {
-    minutesToNews: null, spreadPips: 1.0, slPips: 12, atrPercentile: 50,
+    minutesToNews: null, spreadPips: 1.0, slPips: 20, atrPercentile: 50,
     counterTrendBlocked: false, h1h4Agree: true,
   };
-  assert(spreadOk(calm) === true, `1.0p spread on a 12p stop passes the cap`);
-  assert(spreadOk({ ...calm, spreadPips: 4.0 }) === false,
-    `4.0p spread on a 12p stop fails the cap (>12/4)`);
+  assert(spreadOk(calm) === true, `1.0p spread on a 20p stop is exactly the 5% cap and passes`);
+  assert(spreadOk({ ...calm, spreadPips: 1.1 }) === false, `1.1p spread on a 20p stop fails the 5% cap`);
+  assert(spreadOk({ ...calm, spreadPips: null }) === false, `An unknown spread fails the cap`);
   assert(atrGateOk(calm) === true, `ATR p50 passes the 10–90 gate`);
   assert(atrGateOk({ ...calm, atrPercentile: 5 }) === false, `ATR p5 is dead chop`);
   assert(atrGateOk({ ...calm, atrPercentile: 97 }) === false, `ATR p97 is chaos`);

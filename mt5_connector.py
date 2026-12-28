@@ -204,8 +204,10 @@ def get_account_info():
 def get_ticks():
     """Get market ticks for major symbols"""
     if MT5_AVAILABLE:
-        # Exness MT5 uses 'm' suffix for symbols
-        symbols = ["EURUSDm", "GBPUSDm", "USDJPYm", "AUDUSDm", "USDCADm", "USDCHFm", "XAUUSDm", "UKOILm"]
+        # Exness MT5 uses 'm' suffix for symbols. Every market that mt5_scanner.py
+        # ranks must be here: the autopilot's spread cap needs its live spread.
+        symbols = ["EURUSDm", "GBPUSDm", "USDJPYm", "AUDUSDm", "USDCADm", "USDCHFm", "NZDUSDm",
+                   "EURJPYm", "GBPJPYm", "EURGBPm", "XAUUSDm", "UKOILm", "USOILm"]
         ticks_data = {}
         
         # Debug: Check which symbols are actually available

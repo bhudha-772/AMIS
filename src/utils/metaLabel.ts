@@ -712,8 +712,9 @@ export function walkForward(
 //   • newsBlackout — ±5 min around high-impact events, extended after rate
 //     decisions (newsList carries impact + event name; rate decisions match
 //     /rate|fomc|ecb|boe|boj|rba|boc|snb|nfp|non-?farm|cpi/i).
-//   • spreadCap — live spread must be ≤ slPips / spreadDivisor (default 4:
-//     paying more than a quarter of the stop in spread is noise-fill).
+//   • spreadCap — live spread must be ≤ MAX_SPREAD_SHARE of the stop. On real 2026
+//     prices of 16 markets, the dearer the spread was next to the stop, the more
+//     trades lost: 0.02 per 1 at risk under 3%, 0.19 at 15-30%.
 //   • atrPercentileGate — ATR percentile must sit inside [min,max]
 //     (default 10-90: skip dead chop AND untradeable expansion).
 // abCompare runs each candidate set on OUT-OF-SAMPLE rows only and reports
@@ -736,7 +737,6 @@ export interface FilterContext {
 export interface FilterConfig {
   blackoutMin?: number; // default 5
   rateDecisionExtraMin?: number; // default 30
-  spreadDivisor?: number; // default 4
   atrMin?: number; // default 10
   atrMax?: number; // default 90
 }
@@ -758,11 +758,13 @@ export function inNewsBlackout(ctx: FilterContext, cfg?: FilterConfig): boolean 
   return mins <= windowMin;
 }
 
+/** The most the autopilot pays in spread, as a share of the stop. */
+export const MAX_SPREAD_SHARE = 0.05;
+
 /** True when live spread is cheap enough relative to the planned stop. */
-export function spreadOk(ctx: FilterContext, cfg?: FilterConfig): boolean {
+export function spreadOk(ctx: Pick<FilterContext, "spreadPips" | "slPips">): boolean {
   if (ctx.spreadPips == null || !(ctx.slPips > 0)) return false;
-  const divisor = cfg?.spreadDivisor ?? 4;
-  return ctx.spreadPips <= ctx.slPips / divisor;
+  return ctx.spreadPips <= ctx.slPips * MAX_SPREAD_SHARE;
 }
 
 /** True when volatility is tradeable: not dead chop, not chaos. */
@@ -792,7 +794,7 @@ export function armAllows(
   const { ctx } = row;
   if (inNewsBlackout(ctx, cfg)) return false; // blackout applies to every arm
   const trendOk = !ctx.counterTrendBlocked && ctx.h1h4Agree === true;
-  const volOk = spreadOk(ctx, cfg) && atrGateOk(ctx, cfg);
+  const volOk = spreadOk(ctx) && atrGateOk(ctx, cfg);
   if (arm === "base") return true;
   if (arm === "plusTrend") return trendOk;
   if (arm === "plusVol") return volOk;

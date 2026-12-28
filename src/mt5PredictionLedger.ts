@@ -54,6 +54,7 @@ export interface RecordPredictionInput {
   ticket?: number | null;
   shouldTrade?: boolean;
   skipReason?: string;
+  debate?: "approved" | "stopped";
   now?: number;
   /** Full feature snapshot saved with the verdict (meta-label inputs). */
   features?: PredictionFeatures | null;
@@ -138,6 +139,7 @@ export function recordPrediction(input: RecordPredictionInput): MT5PredictionRec
     // auto-trader was simply switched off.
     shouldTrade: input.shouldTrade ?? true,
     skipReason: input.skipReason || "",
+    ...(input.debate ? { debate: input.debate } : {}),
     status: "PENDING",
     resolvedAt: null,
     observedPrice: null,
@@ -324,6 +326,12 @@ export function computePredictionStats(records: MT5PredictionRecord[]): MT5Predi
   const slFirst = records.filter(r => r.touchOutcome === "SL_FIRST").length;
   const timeouts = records.filter(r => r.touchOutcome === "TIMEOUT").length;
 
+  const afterDebate = (decision: "approved" | "stopped") => {
+    const rows = records.filter(r => r.debate === decision);
+    const rs = rows.filter(r => typeof r.rMultiple === "number" && Number.isFinite(r.rMultiple)).map(r => r.rMultiple as number);
+    return { wins: rows.filter(r => r.status === "WIN").length, losses: rows.filter(r => r.status === "LOSS").length, avgR: avg(rs) };
+  };
+
   return {
     total: records.length,
     pending: records.filter(r => r.status === "PENDING").length,
@@ -342,6 +350,7 @@ export function computePredictionStats(records: MT5PredictionRecord[]): MT5Predi
     timeouts,
     netR: rVals.length > 0 ? round2(rVals.reduce((s, v) => s + v, 0)) : null,
     avgRPerTrade: rVals.length > 0 ? round2(rVals.reduce((s, v) => s + v, 0) / rVals.length) : null,
+    debate: { approved: afterDebate("approved"), stopped: afterDebate("stopped") },
     tpFirstRatePct: tpFirst + slFirst > 0 ? round2((tpFirst / (tpFirst + slFirst)) * 100) : null,
     byQuality
   };

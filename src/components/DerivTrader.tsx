@@ -33,6 +33,12 @@ import { buildCandlesFromTicks } from "../unifiedCandles";
 import { DERIV_PUBLIC_WS_URL } from "../config/derivConfig";
 import { fetchOptionsAccounts, requestAccountOtpUrl, redactDerivUrl } from "../utils/derivOptionsApi";
 import { closeWebSocketGracefully } from "../utils/closeWebSocketGracefully";
+import { TradeDebateCard, useDebateSwitch } from "./TradeDebateCard";
+import { DerivDebater } from "../utils/derivDebate";
+import type { Debate } from "../utils/tradeDebate";
+
+// A Higher/Lower signal is about the next 5 ticks, so it does not keep.
+const MAX_SIGNAL_AGE_MS = 5000;
 
 // Types for Machine Learning Insight
 interface LearnedInsight {
@@ -324,6 +330,16 @@ export function DerivTrader() {
 
   // Auto-Pilot Mode State
   const [autoPilotEnabled, setAutoPilotEnabled] = useState<boolean>(false);
+  const autoPilotEnabledRef = useRef(false);
+  autoPilotEnabledRef.current = autoPilotEnabled;
+
+  // The debate about the trade the autopilot wants
+  const [debateOn, setDebateOn] = useDebateSwitch("higher-lower");
+  const [debate, setDebate] = useState<Debate | null>(null);
+  const [debateStatus, setDebateStatus] = useState("");
+  const debaterRef = useRef<DerivDebater | null>(null);
+  const debatingRef = useRef(false);
+  useEffect(() => () => debaterRef.current?.close(), []);
   const [lastAutoPilotTradeTime, setLastAutoPilotTradeTime] = useState<number>(0);
   const [showPocOverlay, setShowPocOverlay] = useState<boolean>(true);
   const [activePocAnalysis, setActivePocAnalysis] = useState<VolumeProfileAnalysis | null>(null);
@@ -678,6 +694,14 @@ export function DerivTrader() {
       return { defaultOffset: Math.abs(item.higher), step: item.step, decimals: item.decimals };
     }
     return { defaultOffset: 0.5, step: 0.05, decimals: 2 };
+  };
+
+  /** The barrier distance Deriv will be asked for: at least one step, on this market's grid. */
+  const barrierDistance = (symbol: string, distance: number): number => {
+    const { step, decimals } = getAssetBarrierConfig(symbol);
+    let size = Math.max(step, Math.abs(distance));
+    if (step >= 1) size = Math.max(step, Math.round(size / step) * step);
+    return Number(size.toFixed(decimals));
   };
 
   // Reset manual barrier offset when asset changes to match its price range
@@ -1983,6 +2007,22 @@ export function DerivTrader() {
     }
   }, [tickHistory]);
 
+  /** The stake purchaseContract will use once its loss recovery is applied, for the debate. */
+  const nextStake = (base: number, payout: number): number => {
+    const losses = consecutiveLossesRef.current;
+    if (!martingaleEnabled || losses === 0 || losses >= 4) return base;
+    const raised = martingaleModeRef.current === "fixed"
+      ? base * martingaleMultiplierRef.current ** losses
+      : (martingaleLossAccumulatorRef.current + base) / Math.max(0.01, payout - 1);
+    return raised > martingaleMaxCapRef.current ? base : raised;
+  };
+
+  useEffect(() => {
+    if (!autoPilotEnabled || !debateOn) return;
+    debaterRef.current ??= new DerivDebater();
+    debaterRef.current.prepare(activeAsset.symbol);
+  }, [autoPilotEnabled, debateOn, activeAsset]);
+
   // Automated Auto-Pilot Trading Loop powered by Gemini AI
   useEffect(() => {
     if (!autoPilotEnabled) return;
@@ -2104,6 +2144,37 @@ export function DerivTrader() {
           console.log(`[CALIBRATED SIZING] ${hlCalibration.reason} -> stake $${stake} adjusted to $${calibratedStake}.`);
         }
 
+        if (debateOn) {
+          if (debatingRef.current) return;
+          debatingRef.current = true;
+          const startedAt = Date.now();
+          setDebateStatus("Debating...");
+          try {
+            debaterRef.current ??= new DerivDebater();
+            const result = await debaterRef.current.higherLower({
+              symbol: targetAsset.symbol, side: data.signal, offset: barrierDistance(targetAsset.symbol, data.barrierOffset), ticks: 5,
+              stake: (payout) => nextStake(calibratedStake, payout), balance, live: history,
+              aiConfidence: data.confidence, drift: data.structuralBias,
+              own: contractHistory.filter((c) => c.symbol === targetAsset.symbol && c.type === direction)
+                .map((c) => ({ stake: c.stake, profit: c.status === "WON" ? c.payout - c.stake : -c.stake })),
+            });
+            setDebate(result);
+            setDebateStatus("");
+            console.log(`[DEBATE] ${result.approved ? "Approved" : "Stopped"} ${direction} on ${targetAsset.name}: ${result.reason}`);
+            if (!result.approved) return;
+          } catch (err) {
+            setDebateStatus(`No trade: the debate could not run. ${(err as Error).message}`);
+            return;
+          } finally {
+            debatingRef.current = false;
+          }
+          if (Date.now() - startedAt > MAX_SIGNAL_AGE_MS) {
+            setDebateStatus("Approved, but not traded: the debate took too long and the signal is out of date.");
+            return;
+          }
+          if (!autoPilotEnabledRef.current) return; // switched off meanwhile
+        }
+
         purchaseContract(direction, targetAsset, calibratedStake, 5, data.barrierOffset, {
           confidencePct: data.confidence,
           setupQuality: data.setupQuality,
@@ -2116,7 +2187,7 @@ export function DerivTrader() {
     };
  
     runAutopilotGeminiAnalysis();
-  }, [allAssetTicks, autoPilotEnabled, wsStatus, authInfo, lastAutoPilotTradeTime, contractHistory, activeAsset, lastTick, allAssetHistories, activePocAnalysis]);
+  }, [allAssetTicks, autoPilotEnabled, wsStatus, authInfo, lastAutoPilotTradeTime, contractHistory, activeAsset, lastTick, allAssetHistories, activePocAnalysis, debateOn]);
 
   // Match active contracts tick-by-tick for ANY symbol
   const processContractsWithNewTick = (symbol: string, currentPrice: number, epoch: number) => {
@@ -2274,22 +2345,8 @@ export function DerivTrader() {
       activeOffset = type === "Higher" ? barrierOffsetHigher : barrierOffsetLower;
     }
 
-    // Safeguard: Ensure barrier offset is non-zero. If it is smaller than config.step, adjust it while preserving user's manual sign.
-    const config = getAssetBarrierConfig(targetAsset.symbol);
-    if (Math.abs(activeOffset) < config.step) {
-      const userSign = activeOffset < 0 ? -1 : 1;
-      activeOffset = userSign * config.step;
-    }
-
-    // Align with step requirements and format to correct decimals
-    if (config.step >= 1) {
-      const userSign = activeOffset < 0 ? -1 : 1;
-      activeOffset = Math.round(Math.abs(activeOffset) / config.step) * config.step * userSign;
-      if (activeOffset === 0) {
-        activeOffset = userSign * config.step;
-      }
-    }
-    activeOffset = Number(activeOffset.toFixed(config.decimals));
+    // Keep the sign: it decides which side of the price the barrier is on.
+    activeOffset = (activeOffset < 0 ? -1 : 1) * barrierDistance(targetAsset.symbol, activeOffset);
 
     let targetStake = baseStake;
 
@@ -4042,6 +4099,10 @@ export function DerivTrader() {
                   )}
                 </div>
               </div>
+            </div>
+
+            <div className="mb-5">
+              <TradeDebateCard on={debateOn} setOn={setDebateOn} debate={debate} status={debateStatus} />
             </div>
 
             {/* Matrix / List of Symbols Scanner */}
