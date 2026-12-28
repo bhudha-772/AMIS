@@ -14,6 +14,7 @@ import { DerivTrader } from "./components/DerivTrader";
 import { DerivRiseFallTrader } from "./components/DerivRiseFallTrader";
 import { DerivAccumulatorTrader } from "./components/DerivAccumulatorTrader";
 import { DerivDigitsTrader } from "./components/DerivDigitsTrader";
+import { DerivStrategyLab } from "./components/DerivStrategyLab";
 import { ForexMT5Trader } from "./components/ForexMT5Trader";
 import { StrategyResearchLab } from "./components/StrategyResearchLab";
 import { DecisionIntelligencePanel } from "./components/DecisionIntelligencePanel";
@@ -48,7 +49,7 @@ function DashboardContent() {
   
   // Platform selection: "binance" (Pro Terminal), "deriv" (DTrader Options), "deriv-rise-fall" (Rise & Fall App), "deriv-accumulators" (Accumulators App), or "forex" (MetaTrader 5)
   const [platformMode, setPlatformMode] = useState<
-    "binance" | "deriv" | "deriv-rise-fall" | "deriv-accumulators" | "deriv-digits" | "forex"
+    "binance" | "deriv" | "deriv-rise-fall" | "deriv-accumulators" | "deriv-digits" | "deriv-lab" | "forex"
   >("deriv-rise-fall");
 
   // Workspace selection: "standard" pro grid, "dual-chart" desk, "analysis" desk, "research-lab", "decision-intelligence", "risk-management", "execution-lab" or "supervisor" or "director" or "smc" or "kimi"
@@ -162,6 +163,18 @@ function DashboardContent() {
             >
               <span className={`w-1.5 h-1.5 rounded-full ${platformMode === "deriv-digits" ? "bg-white" : "bg-[#7c3aed]"}`} />
               <span>Deriv Digits</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlatformMode("deriv-lab")}
+              className={`px-3 py-1 text-[10px] sm:text-xs font-black rounded-md transition-all flex items-center space-x-1.5 cursor-pointer ${
+                platformMode === "deriv-lab"
+                  ? "bg-[#0ea5e9] text-white shadow-sm"
+                  : "text-[#848e9c] hover:text-white"
+              }`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${platformMode === "deriv-lab" ? "bg-white" : "bg-[#0ea5e9]"}`} />
+              <span>Strategy Lab</span>
             </button>
             <button
               type="button"
@@ -487,6 +500,10 @@ function DashboardContent() {
         ) : platformMode === "deriv-digits" ? (
           <div className="flex-1 h-full min-h-0">
             <DerivDigitsTrader />
+          </div>
+        ) : platformMode === "deriv-lab" ? (
+          <div className="flex-1 h-full min-h-0 min-w-0">
+            <DerivStrategyLab />
           </div>
         ) : platformMode === "forex" ? (
           <div className="flex-1 h-full min-h-0">
