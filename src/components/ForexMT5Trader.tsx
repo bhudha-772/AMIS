@@ -20,7 +20,8 @@ import {
   emaValue,
   isCounterTrend,
   solveSLTP,
-  solveSLTPFromAtrPips
+  solveSLTPFromAtrPips,
+  spreadShare
 } from "../utils/signalMath";
 /* Price-action knowledge is the unit-tested implementation in priceAction
    (fractals, swings, double top/bottom, head-and-shoulders, liquidity raids).
@@ -963,7 +964,9 @@ export function ForexMT5Trader() {
         sortedRankings.forEach((r: any) => {
           if (!r.symbol || synced.some(s => s.symbol === r.symbol)) return;
           const px = Number(r.lastPrice) || 0;
-          const digits = px >= 1000 ? 2 : px >= 100 ? 3 : 5;
+          // The broker's own digits. Guessing them from the price gave oil under $100 a
+          // pip 100 times too small, and MT5 refused its stops.
+          const digits = r.digits ?? (px >= 1000 ? 2 : px >= 100 ? 3 : 5);
           synced.push({
             symbol: r.symbol,
             name: `${r.symbol} — MT5 Market Watch`,
@@ -1976,14 +1979,38 @@ export function ForexMT5Trader() {
         ? matrixSnapshot
         : [{ symbol: selectedSymbolCode }];
       const eligiblePool = rankedPool.filter((r: any) => r && r.symbol && !excluded.has(r.symbol));
-      const candidateQueue = (eligiblePool.length > 0 ? eligiblePool : [rankedPool[0]])
-        .filter(Boolean)
-        .slice(0, AMIS_MAX_CANDIDATES);
+      const pool: any[] = (eligiblePool.length > 0 ? eligiblePool : [rankedPool[0]]).filter(Boolean);
+
+      // COST FIRST, for the autopilot only: a market over the spread cap cannot be traded,
+      // so it must not use up one of the AI's tries. The scan has no ATR for the M1 and D1
+      // charts; there each market is checked on its own bars, just before the AI call.
+      const costOf = (market: any): number => {
+        const s = symbolsRef.current.find((x) => x.symbol === market.symbol);
+        return (s && spreadShare(market.atrByTf?.[timeframe], s.pipSize, s.spreadPips)) || 0;
+      };
+      const tooDear = isAiAutoTraderActiveRef.current ? pool.filter((m) => costOf(m) > MAX_SPREAD_SHARE) : [];
+      const candidateQueue = pool.filter((m) => !tooDear.includes(m)).slice(0, AMIS_MAX_CANDIDATES);
 
       if (matrixSnapshot.length > 0) {
         addLog(`[AMIS SCANNER] Scanned ${matrixSnapshot.length} markets — evaluating up to ${candidateQueue.length} candidate${candidateQueue.length === 1 ? "" : "s"} this cycle.${excludeSymbolsList.length > 0 ? ` Excluded: ${excludeSymbolsList.join(", ")}.` : ""}`);
       } else {
         addLog(`[AMIS SCANNER] No market scan from the last minute (MT5 may be offline or busy). Using only the market on the chart: ${selectedSymbolCode}`);
+      }
+      if (tooDear.length > 0) {
+        const list = tooDear.map((m) => `${m.symbol} ${(costOf(m) * 100).toFixed(1)}%`).join(", ");
+        const limit = `over ${MAX_SPREAD_SHARE * 100}% of the stop on the ${timeframe} chart`;
+        const msg = candidateQueue.length > 0
+          ? `Skipped, because their spread is ${limit}: ${list}.`
+          : `No market to trade right now. Every spread is ${limit}: ${list}. Longer charts have wider stops, so more markets pass there.`;
+        addLog(`[AMIS COST CHECK] ${msg}`);
+        setProTraderThoughts(prev => [{
+          id: `thought-cost-${Date.now()}`,
+          timestamp: new Date().toLocaleTimeString(),
+          stage: "COST CHECK",
+          thought: msg,
+          type: "risk" as const
+        }, ...prev].slice(0, 30));
+        if (candidateQueue.length === 0) setAutopilotStats(prev => ({ ...prev, lastSkipReason: msg }));
       }
 
       let tradedThisCycle = false;
@@ -2141,6 +2168,31 @@ export function ForexMT5Trader() {
       // Passes the symbol object + FRESH candles so stops scale to real
       // per-symbol volatility (fixes the universal 10/22 bug).
       const { slPips, tpPips } = getSolvedSLTPPips(activeSymbolObj, targetCandles);
+
+      // SPREAD CAP: every trade pays the spread, won or lost. Checked before the AI is asked,
+      // before the debate and after it, because those take minutes and a spread can jump.
+      const overSpreadCap = (): string => {
+        const spreadPips = symbolsRef.current.find((s) => s.symbol === activeSymbolObj.symbol)?.spreadPips || null;
+        if (spreadOk({ spreadPips, slPips })) return "";
+        return `Spread cap on ${activeSymbolObj.symbol}: ` + (spreadPips == null
+          ? "the live spread is not known."
+          : `the ${spreadPips.toFixed(1)}p spread is ${((spreadPips / slPips) * 100).toFixed(1)}% of the ${slPips}p stop (limit ${MAX_SPREAD_SHARE * 100}%). Entry cost too high — sitting out.`);
+      };
+      const noteSpreadCap = (msg: string) => {
+        addLog(`[PRO SPREAD CAP] ${msg}`);
+        setProTraderThoughts(prev => [{
+          id: `thought-spread-${Date.now()}`,
+          timestamp: new Date().toLocaleTimeString(),
+          stage: "SPREAD CAP FILTER",
+          thought: msg,
+          type: "risk" as const
+        }, ...prev].slice(0, 30));
+      };
+      if (isAiAutoTraderActiveRef.current && overSpreadCap()) {
+        noteSpreadCap(overSpreadCap());
+        vetoedThisCycle.push(targetSymCode);
+        continue;
+      }
 
       // STEP 3b: SESSION INTELLIGENCE — DST-correct session state for this pair.
       // Feeds the scalping gate, the cycle log and the UI badge. Computed once
@@ -2606,27 +2658,10 @@ export function ForexMT5Trader() {
           }
         }
 
-        // PRO TRADER RISK CHECK 0b: LIVE-SPREAD CAP
-        // Every trade pays the spread, won or lost. It is read fresh on each call,
-        // because the AI and the debate take minutes and a spread can jump.
-        const overSpreadCap = (): string => {
-          const spreadPips = symbolsRef.current.find((s) => s.symbol === activeSymbolObj.symbol)?.spreadPips || null;
-          if (spreadOk({ spreadPips, slPips })) return "";
-          return `Spread cap on ${activeSymbolObj.symbol}: ` + (spreadPips == null
-            ? "the live spread is not known."
-            : `the ${spreadPips.toFixed(1)}p spread is ${((spreadPips / slPips) * 100).toFixed(1)}% of the ${slPips}p stop (limit ${MAX_SPREAD_SHARE * 100}%). Entry cost too high — sitting out.`);
-        };
+        // PRO TRADER RISK CHECK 0b: SPREAD CAP, again after the AI's answer
         if (!riskBlockReason && overSpreadCap()) {
-          const msg = overSpreadCap();
-          addLog(`[PRO SPREAD CAP] ${msg}`);
-          setProTraderThoughts(prev => [{
-            id: `thought-spread-${Date.now()}`,
-            timestamp: new Date().toLocaleTimeString(),
-            stage: "SPREAD CAP FILTER",
-            thought: msg,
-            type: "risk"
-          }, ...prev].slice(0, 30));
-          riskBlockReason = msg;
+          riskBlockReason = overSpreadCap();
+          noteSpreadCap(riskBlockReason);
         }
 
         // PRO TRADER RISK CHECK 0c: ATR-PERCENTILE GATE (10–90)
@@ -4179,7 +4214,7 @@ export function ForexMT5Trader() {
                   <div>
                     <div className="flex items-center space-x-1.5">
                       <span className="font-bold text-white text-xs">{s.symbol}</span>
-                      <span className="text-[9px] text-[#8b949e]">{s.spreadPips} pip</span>
+                      <span className="text-[9px] text-[#8b949e]">{s.spreadPips.toFixed(1)} pip</span>
                     </div>
                     <div className="text-[9px] text-[#8b949e] truncate max-w-[110px]">{s.name}</div>
                   </div>

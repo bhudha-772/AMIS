@@ -483,6 +483,17 @@ def score_timeframes(timeframes):
         bias = "BUY" if side > 0 else "SELL"
     return average, bias, scores
 
+def average_true_range(candles, period=14):
+    """How far price moves per bar. The same sum as computeATR in src/utils/signalMath.ts,
+    which sets the autopilot's stop."""
+    ranges = [max(bar["high"], before["close"]) - min(bar["low"], before["close"])
+              for before, bar in zip(candles, candles[1:])]
+    count = min(period, len(ranges))
+    atr = sum(ranges[:count]) / count if count else 0.0
+    for size in ranges[count:]:
+        atr = (atr * (count - 1) + size) / count
+    return atr
+
 def scan_symbol(symbol):
     """Scan a single symbol for trading opportunities"""
     if not MT5_AVAILABLE:
@@ -524,6 +535,7 @@ def scan_symbol(symbol):
                     "liquidity": liquidity_data,
                     "indicators": indicators_data,
                     "trend": trend_data,
+                    "atr": average_true_range(candles),
                     "candle_count": len(candles)
                 }
     
@@ -546,6 +558,7 @@ def scan_symbol(symbol):
     
     return {
         "symbol": symbol,
+        "digits": mt5.symbol_info(symbol).digits,
         "score": round(avg_score, 2),
         "bias": overall_bias,
         "timeframes": analysis_results,

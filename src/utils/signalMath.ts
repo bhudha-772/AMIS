@@ -112,6 +112,12 @@ export function solveSLTP(
   return solveSLTPFromAtrPips(atrPips, spreadPips);
 }
 
+/** The spread as a share of the stop solveSLTP would set, or null when either is not known. */
+export function spreadShare(atrPrice: number | null | undefined, pipSize: number, spreadPips: number): number | null {
+  if (!atrPrice || !(atrPrice > 0) || !(spreadPips > 0)) return null;
+  return spreadPips / solveSLTP(atrPrice, pipSize, spreadPips).slPips;
+}
+
 /**
  * SL/TP when ATR is already expressed in pips (e.g. the static per-symbol
  * table used as fallback when no candles are available). Same researched

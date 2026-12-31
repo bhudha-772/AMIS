@@ -16,6 +16,7 @@ import {
   isCounterTrend,
   solveSLTP,
   solveSLTPFromAtrPips,
+  spreadShare,
 } from "./signalMath";
 
 export function runSignalMathTests(): { passed: number; failed: number; errors: string[] } {
@@ -152,6 +153,15 @@ export function runSignalMathTests(): { passed: number; failed: number; errors: 
   const oldDefault = solveSLTPFromAtrPips(12, 1.0);
   assert(oldDefault.slPips === 18,
     `Old "default 12" path yields 12×1.5=18p — no symbol should hit this via suffix mismatch anymore (got ${oldDefault.slPips})`);
+
+  /* ── SPREAD SHARE: the cost check that runs before the AI is asked ── */
+  const near = (a: number | null, b: number) => a !== null && Math.abs(a - b) < 1e-9;
+  assert(near(spreadShare(0.00062, 0.0001, 0.8), 0.8 / 9), `EURUSD: a 0.8p spread on a 9p stop is 8.9%`);
+  assert(near(spreadShare(8, 0.1, 2.6), 2.6 / 120), `Gold: a 2.6p spread on a 120p stop is 2.2%`);
+  assert(near(spreadShare(0.3, 0.01, 2), 2 / 45), `Oil with the broker's pip: a 2p spread on a 45p stop is 4.4%`);
+  assert(near(spreadShare(0.3, 0.0001, 200), 0.5), `Oil with a pip 100 times too small could never pass`);
+  assert(spreadShare(null, 0.0001, 0.8) === null && spreadShare(0.001, 0.0001, 0) === null,
+    `Without an ATR or a spread there is no answer`);
 
   console.log(`=== Signal Math Tests: ${passed} passed, ${failed} failed ===`);
   if (failed > 0) console.error("Failures:", errors);

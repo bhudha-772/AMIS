@@ -5264,7 +5264,10 @@ JSON.stringify(chartData, null, 2) + "\n" +
           M15: tfTrend("M15"),
           H1: tfTrend("H1"),
           H4: tfTrend("H4")
-        }
+        },
+        // The autopilot works out what each market costs from these, before it asks the AI.
+        atrByTf: Object.fromEntries(Object.entries<any>(tfs).map(([name, node]) => [name, Number(node?.atr) || null])),
+        digits: Number.isInteger(m?.digits) ? m.digits : null
       };
     }).filter((r: any) => r.symbol);
 
