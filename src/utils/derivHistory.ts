@@ -7,6 +7,7 @@ import type { Bet, TickData } from "./ideaLab";
 
 const PAGE = 2000; // most ticks Deriv sends at once
 const ANSWER_TIMEOUT_MS = 15000;
+const SILENCE_MS = 20000; // live prices come every second or two
 
 export interface MarketHistory extends TickData {
   offsets: BarrierOffsets;
@@ -81,6 +82,30 @@ export class DerivHistory {
       onProgress(times.length);
     }
     return { times, prices, decimals, offsets };
+  }
+
+  /** The prices between two times (epoch seconds), oldest first, at most 2,000 of them. */
+  async between(symbol: string, start: number, end: number): Promise<TickData & { decimals: number }> {
+    const answer = await this.ask({ ticks_history: symbol, start, end: String(end), count: PAGE, style: "ticks" });
+    return { times: (answer.history?.times ?? []).map(Number), prices: (answer.history?.prices ?? []).map(Number), decimals: Number(answer.pip_size ?? 2) };
+  }
+
+  /** Every new price as it comes, until the returned function is called. `onLost` is called once if they stop coming. */
+  async follow(symbol: string, onPrice: (price: number, decimals: number) => void, onLost: () => void): Promise<() => void> {
+    const socket = await this.open();
+    const id = ++this.lastId;
+    let silence: ReturnType<typeof setTimeout>;
+    const stop = () => { clearTimeout(silence); this.waiting.delete(id); };
+    const lost = () => { stop(); this.close(); onLost(); };
+    const expect = () => { clearTimeout(silence); silence = setTimeout(lost, SILENCE_MS); };
+    this.waiting.set(id, ({ tick }) => {
+      if (!tick) return lost();
+      expect();
+      onPrice(Number(tick.quote), Number(tick.pip_size));
+    });
+    expect();
+    socket.send(JSON.stringify({ ticks: symbol, subscribe: 1, req_id: id }));
+    return stop;
   }
 
   /** Total Deriv pays back per 1 staked when this digit bet wins. */

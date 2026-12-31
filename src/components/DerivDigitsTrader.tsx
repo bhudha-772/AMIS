@@ -10,6 +10,7 @@ import {
   X,
   BarChart3,
   Clock,
+  Dices,
   Zap,
 } from "lucide-react";
 import { DERIV_PUBLIC_WS_URL } from "../config/derivConfig";
@@ -18,6 +19,7 @@ import {
   fetchOptionsAccounts,
   requestAccountOtpUrl,
 } from "../utils/derivOptionsApi";
+import { DigitPractice } from "./DigitPractice";
 import { SMCPanel } from "./SMCPanel";
 import { ScanRow, ScanVerdict, runLiveMarketScan } from "../utils/derivMarketScanner";
 
@@ -316,6 +318,7 @@ export function DerivDigitsTrader() {
   const [isWsAuthorized, setIsWsAuthorized] = useState<boolean>(false);
   const [reconnectTrigger, setReconnectTrigger] = useState<number>(0);
   const [isSMCOpen, setIsSMCOpen] = useState<boolean>(false);
+  const [isPracticeOpen, setIsPracticeOpen] = useState<boolean>(false);
   const [proposalNonce, setProposalNonce] = useState<number>(0);
 
   // --- Trading state ---
@@ -977,7 +980,7 @@ export function DerivDigitsTrader() {
   return (
     <div className="flex flex-col h-full bg-slate-50 text-slate-900 select-none overflow-hidden font-sans">
       {/* HEADER */}
-      <header className="bg-white border-b border-slate-200 px-4 py-2.5 flex items-center justify-between shadow-2xs shrink-0">
+      <header className="bg-white border-b border-slate-200 px-4 py-2.5 flex flex-wrap gap-2 items-center justify-between shadow-2xs shrink-0">
         <div className="flex items-center space-x-3">
           <div className="w-8 h-8 rounded-xl bg-[#7c3aed] flex items-center justify-center text-white shadow-sm">
             <Hash className="w-4 h-4" />
@@ -997,7 +1000,7 @@ export function DerivDigitsTrader() {
           </div>
         </div>
 
-        <div className="flex items-center space-x-3">
+        <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center space-x-2 px-3 py-1 rounded-xl bg-slate-100 border border-slate-200 text-xs font-bold font-mono">
             <span
               className={`w-2 h-2 rounded-full ${
@@ -1035,6 +1038,20 @@ export function DerivDigitsTrader() {
               {currencySymbol}
             </span>
           </div>
+
+          <button
+            type="button"
+            aria-expanded={isPracticeOpen}
+            onClick={() => setIsPracticeOpen(!isPracticeOpen)}
+            className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl border font-bold text-xs transition cursor-pointer ${
+              isPracticeOpen
+                ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+            }`}
+          >
+            <Dices className="w-4 h-4" />
+            <span>Practice</span>
+          </button>
 
           <button
             type="button"
@@ -1153,7 +1170,7 @@ export function DerivDigitsTrader() {
       {/* MAIN CONTENT */}
       <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-y-auto lg:overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
         {/* LEFT PANE */}
-        <div className="flex-1 flex flex-col min-h-0 bg-slate-50 lg:overflow-y-auto custom-scrollbar p-4 space-y-4">
+        <div className="shrink-0 lg:flex-1 flex flex-col lg:min-h-0 bg-slate-50 lg:overflow-y-auto custom-scrollbar p-4 space-y-4">
           {/* Asset Picker + Spot */}
           <div className="bg-white border border-slate-200 p-3.5 rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-xs">
             <div className="relative">
@@ -1237,6 +1254,8 @@ export function DerivDigitsTrader() {
               </div>
             </div>
           </div>
+
+          {isPracticeOpen && <DigitPractice />}
 
           {/* SMC Panel */}
           {isSMCOpen && (
