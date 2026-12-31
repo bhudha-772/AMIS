@@ -478,6 +478,7 @@ import {
   runPython
 } from "./src/serverSecurity";
 import { parseDebateRequest, runDebate } from "./src/debateApi";
+import { registerDipRoutes } from "./src/dipApi";
 import { computeHorizonForecast } from "./src/probabilityEngine";
 import {
   runHistoricalBacktest,
@@ -2616,6 +2617,7 @@ async function startServer() {
   registerSupervisorRoutes(app);
   registerForensicsRoutes(app);
   registerDirectorRoutes(app);
+  registerDipRoutes(app);
 
   // Run deterministic tests
   try {

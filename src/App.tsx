@@ -15,6 +15,7 @@ import { DerivRiseFallTrader } from "./components/DerivRiseFallTrader";
 import { DerivAccumulatorTrader } from "./components/DerivAccumulatorTrader";
 import { DerivDigitsTrader } from "./components/DerivDigitsTrader";
 import { DerivStrategyLab } from "./components/DerivStrategyLab";
+import { DipWatcher } from "./components/DipWatcher";
 import { ForexMT5Trader } from "./components/ForexMT5Trader";
 import { StrategyResearchLab } from "./components/StrategyResearchLab";
 import { DecisionIntelligencePanel } from "./components/DecisionIntelligencePanel";
@@ -49,7 +50,7 @@ function DashboardContent() {
   
   // Platform selection: "binance" (Pro Terminal), "deriv" (DTrader Options), "deriv-rise-fall" (Rise & Fall App), "deriv-accumulators" (Accumulators App), or "forex" (MetaTrader 5)
   const [platformMode, setPlatformMode] = useState<
-    "binance" | "deriv" | "deriv-rise-fall" | "deriv-accumulators" | "deriv-digits" | "deriv-lab" | "forex"
+    "binance" | "deriv" | "deriv-rise-fall" | "deriv-accumulators" | "deriv-digits" | "deriv-lab" | "forex" | "dips"
   >("deriv-rise-fall");
 
   // Workspace selection: "standard" pro grid, "dual-chart" desk, "analysis" desk, "research-lab", "decision-intelligence", "risk-management", "execution-lab" or "supervisor" or "director" or "smc" or "kimi"
@@ -187,6 +188,18 @@ function DashboardContent() {
             >
               <span className={`w-1.5 h-1.5 rounded-full ${platformMode === "forex" ? "bg-black" : "bg-[#58a6ff]"}`} />
               <span>Forex MT5</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlatformMode("dips")}
+              className={`px-3 py-1 text-[10px] sm:text-xs font-black rounded transition-all flex items-center space-x-1.5 cursor-pointer ${
+                platformMode === "dips"
+                  ? "bg-[#14b8a6] text-black shadow-sm"
+                  : "text-[#848e9c] hover:text-white"
+              }`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${platformMode === "dips" ? "bg-black" : "bg-[#14b8a6]"}`} />
+              <span>Dip Watcher</span>
             </button>
           </div>
 
@@ -498,7 +511,7 @@ function DashboardContent() {
             <DerivAccumulatorTrader />
           </div>
         ) : platformMode === "deriv-digits" ? (
-          <div className="flex-1 h-full min-h-0">
+          <div className="flex-1 h-full min-h-0 min-w-0">
             <DerivDigitsTrader />
           </div>
         ) : platformMode === "deriv-lab" ? (
@@ -508,6 +521,10 @@ function DashboardContent() {
         ) : platformMode === "forex" ? (
           <div className="flex-1 h-full min-h-0">
             <ForexMT5Trader />
+          </div>
+        ) : platformMode === "dips" ? (
+          <div className="flex-1 h-full min-h-0 min-w-0">
+            <DipWatcher />
           </div>
         ) : activeWorkspace === "analysis" ? (
           <div className="flex-1 h-full min-h-0 overflow-y-auto md:overflow-hidden">
